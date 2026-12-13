@@ -1,6 +1,7 @@
 // Gravacoes de depuracao (DEBUG_AUDIO=true).
 //
-// Cada frase vira dois arquivos em debug/:
+// Guarda so as ultimas DEBUG_AUDIO_KEEP frases (padrao 10). Cada uma vira
+// dois arquivos em debug/:
 //   20261213-192201-12.wav   audio exatamente como foi ao Whisper
 //   20261213-192201-12.json  nivel do VAD, transcricao, decisao e tempos
 //
@@ -12,7 +13,10 @@ import { join } from "node:path";
 import { logger } from "./log.js";
 
 const DIR = "debug";
-const KEEP = 200;
+function keep(): number {
+  const n = Number(process.env.DEBUG_AUDIO_KEEP ?? 10);
+  return Number.isFinite(n) && n >= 1 ? Math.floor(n) : 10;
+}
 
 const log = logger("DEBUG");
 
@@ -62,7 +66,7 @@ async function prune() {
   const files = (await readdir(DIR)).filter((f) => /^\d{8}-\d{6}-\d+\.(wav|json)$/.test(f)).sort();
   const bases = [...new Set(files.map((f) => f.replace(/\.(wav|json)$/, "")))];
 
-  for (const base of bases.slice(0, Math.max(0, bases.length - KEEP))) {
+  for (const base of bases.slice(0, Math.max(0, bases.length - keep()))) {
     for (const ext of ["wav", "json"]) {
       await unlink(join(DIR, `${base}.${ext}`)).catch(() => {});
     }

@@ -9,6 +9,7 @@ import {
   named,
   findWakeWord,
   removeWakeWord,
+  matchAction,
   resolveAction,
 } from "../src/personality.js";
 import { cleanTranscript, validTranscript, rejectTranscript, confidenceOf } from "../src/ai.js";
@@ -456,4 +457,47 @@ test("mic: tells network loss apart from microphone (I2S) loss", () => {
   assert.ok(run({ fps: 50, dropped: 40, queueMax: 50 }, 50).includes("AUDIO_DESCARTADO"));
   // Tudo certo.
   assert.deepEqual(run({ fps: 50, sentFps: 50, dropped: 0 }, 50), []);
+});
+
+// --- "Ivone" ouvido como "E ai" e apps mal escritos ---------------------------
+
+test("'E ai' wakes the robot only with clear speech and never runs an action", () => {
+  const base = { confidence: "alta" as const, awake: false };
+  // Frase inteira "E ai." (descartada como ruido pelo STT) com fala clara: acorda.
+  assert.equal(
+    decide({ ...base, text: "", raw: "E aí.", rejected: "frase tipica de ruido", clearSpeech: true }).kind,
+    "acordar",
+  );
+  // Mesmo texto vindo de ruido/audio picotado: ignora.
+  assert.equal(
+    decide({ ...base, text: "", raw: "E aí.", rejected: "frase tipica de ruido", clearSpeech: false }).kind,
+    "ignorar",
+  );
+  // Trecho descartado por nao parecer fala: ignora.
+  assert.equal(
+    decide({ ...base, text: "", raw: "E aí.", rejected: "todos os trechos descartados (x)", clearSpeech: true }).kind,
+    "ignorar",
+  );
+  // "E ai, abre o Netflix": pede para repetir (nunca executa).
+  const d = decide({ ...base, text: "E aí, abre o Netflix.", clearSpeech: true });
+  assert.equal(d.kind, "repetir");
+  // "E ai, tudo bem?" (conversa entre pessoas): ignora.
+  assert.equal(decide({ ...base, text: "E aí, tudo bem?", clearSpeech: true }).kind, "ignorar");
+  // Ja ouvindo: a frase segue o fluxo normal.
+  assert.notEqual(decide({ ...base, awake: true, text: "E aí, abre o Netflix.", clearSpeech: true }).kind, "acordar");
+});
+
+test("misheard app names still match", () => {
+  for (const [t, a] of [
+    ["Ivone, abre o Metflix", "NETFLIX"],
+    ["Ivone, coloca o Netflics", "NETFLIX"],
+    ["Ivone, abre o Iutubi", "YOUTUBE"],
+    ["Ivone, abre o you tubi", "YOUTUBE"],
+    ["Ivone, abre o Youtub", "YOUTUBE"],
+  ] as const) {
+    assert.equal(matchAction(t).action, a, t);
+  }
+  for (const t of ["Ivone, abre a janela", "Ivone, net de casa", "Ivone, abre o notebook"]) {
+    assert.equal(matchAction(t).action, "NONE", t);
+  }
 });

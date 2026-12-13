@@ -487,7 +487,7 @@ export class MicHealth {
 export class IssueTracker {
   private active = new Map<string, { issue: MicIssue; since: number; lastLog: number }>();
 
-  constructor(private readonly remindMs = 60000) {}
+  constructor(private readonly remindMs = 5 * 60_000) {}
 
   update(issues: MicIssue[], now = Date.now()) {
     const added: MicIssue[] = [];

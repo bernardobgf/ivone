@@ -5,10 +5,18 @@ import {
   findWakeWord,
   removeWakeWord,
   matchAction,
+  findWakeAlias,
   type WakeMatch,
   type Reaction,
 } from "./personality.js";
 import type { Confidence } from "./ai.js";
+import type { VadSegment } from "./audio.js";
+
+/** Fala clara e completa: nivel bem acima do ruido e quase sem audio perdido. */
+export function clearSpeech(v?: VadSegment & { lossPct?: number }): boolean {
+  if (!v) return false;
+  return v.speechMs >= 250 && v.avgSpeechLevel >= v.noise * 3 && (v.lossPct ?? 0) < 30;
+}
 
 export type Decision =
   | { kind: "ignorar"; reason: string; wake?: WakeMatch | null }
@@ -41,9 +49,53 @@ export type DecideInput = {
   awake: boolean;
   /** Motivo do descarte da transcricao, se houver. */
   rejected?: string;
+  /** Texto bruto do Whisper (antes do descarte). */
+  raw?: string;
+  /** O VAD ouviu fala clara e completa (nao ruido nem audio picotado). */
+  clearSpeech?: boolean;
 };
 
-export function decide({ text, confidence, awake, rejected }: DecideInput): Decision {
+export function decide(input: DecideInput): Decision {
+  const { text, awake, clearSpeech } = input;
+
+  // "Ivone" ouvido como "E ai": so vale com fala clara, sem o robo ja estar
+  // ouvindo e sem o nome de verdade no texto.
+  const usable = !input.rejected || input.rejected === "frase tipica de ruido";
+  if (!awake && clearSpeech && usable && !findWakeWord(text)) {
+    const alias = findWakeAlias(input.raw || text);
+    if (alias) {
+      const wake: WakeMatch = {
+        heard: alias.heard,
+        method: "aproximado",
+        distance: 2,
+        position: "inicio",
+        start: 0,
+        end: 0,
+        firstToken: 0,
+        lastToken: 0,
+      };
+
+      if (!alias.rest) return { kind: "acordar", wake };
+
+      // "E ai, abre o Netflix": provavel "Ivone, abre o Netflix", mas sem
+      // certeza do nome. Pede para repetir e fica ouvindo.
+      const { action } = matchAction(alias.rest);
+      if (action !== "NONE") {
+        return {
+          kind: "repetir",
+          reason: `nome incerto ("${alias.heard}") antes de ${action}`,
+          command: alias.rest,
+          action,
+          wake,
+        };
+      }
+    }
+  }
+
+  return decideText(input);
+}
+
+function decideText({ text, confidence, awake, rejected }: DecideInput): Decision {
   if (!text.trim()) {
     return { kind: "ignorar", reason: rejected ?? "sem texto" };
   }

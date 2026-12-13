@@ -2,8 +2,7 @@
 //
 // Formato:  19:22:01.123 INFO  [#12 STT] Transcrito  texto="Ivone, boa noite." conf=alta
 //
-// Nivel por LOG_LEVEL=debug|info|warn|error (padrao: info, ou debug quando
-// DEBUG_AUDIO=true). Lido a cada chamada, pois o .env pode ser carregado
+// Nivel por LOG_LEVEL=debug|info|warn|error (padrao: info). Lido a cada chamada, pois o .env pode ser carregado
 // depois deste modulo.
 
 export type Level = "debug" | "info" | "warn" | "error";
@@ -29,7 +28,7 @@ function minLevel(): number {
 
   if (wanted in ORDER) return ORDER[wanted];
 
-  return process.env.DEBUG_AUDIO === "true" ? ORDER.debug : ORDER.info;
+  return ORDER.info;
 }
 
 export function enabled(level: Level): boolean {

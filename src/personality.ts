@@ -256,6 +256,53 @@ const NETFLIX = /\b(net ?flix|netiflix|netflics|netflex|neflix|netfliques)\b/;
 
 const NEGATION = /\b(nao|nunca|jamais)\b/;
 
+// Grafias que o Whisper inventa para os apps ("Metflix", "Iutubi", "you
+// tub"): comparacao fonetica palavra a palavra (e pares de palavras).
+const APP_KEYS = { YOUTUBE: phonetic("youtube"), NETFLIX: phonetic("netflix") } as const;
+
+function fuzzyApp(t: string): "YOUTUBE" | "NETFLIX" | null {
+  const ws = t.split(" ");
+  const candidates = [...ws, ...ws.slice(1).map((w, i) => ws[i] + w)];
+  let found: "YOUTUBE" | "NETFLIX" | null = null;
+  for (const c of candidates) {
+    const k = phonetic(c);
+    if (k.length < 5) continue;
+    for (const app of ["YOUTUBE", "NETFLIX"] as const) {
+      if (levenshtein(k, APP_KEYS[app]) <= 2) {
+        if (found && found !== app) return null;
+        found = app;
+      }
+    }
+  }
+  return found;
+}
+
+/**
+ * Como o Whisper costuma escrever "Ivone" quando o audio chega ruim.
+ * Valem so como a frase inteira ("E ai.") ou no comeco de um comando de TV
+ * ("E ai, abre o Netflix"), e nunca executam acao direto: ver decide.ts.
+ * Configuravel em WAKE_ALIASES (separado por virgula; vazio desliga).
+ */
+export function wakeAliases(): string[] {
+  const raw = process.env.WAKE_ALIASES ?? "e ai,e vou,e vo,evo,ei vo,e voni";
+  return raw
+    .split(",")
+    .map((a) => words(a))
+    .filter(Boolean);
+}
+
+export type AliasMatch = { heard: string; rest: string };
+
+export function findWakeAlias(text: string): AliasMatch | null {
+  const t = words(text);
+  if (!t) return null;
+  for (const alias of wakeAliases()) {
+    if (t === alias) return { heard: alias, rest: "" };
+    if (t.startsWith(alias + " ")) return { heard: alias, rest: t.slice(alias.length + 1) };
+  }
+  return null;
+}
+
 export type ActionMatch = {
   action: Reaction["action"];
   /** Regra que reconheceu, para os logs. */
@@ -272,8 +319,14 @@ export function matchAction(text: string): ActionMatch {
   // "Nao abre o Netflix" nao pode abrir o Netflix.
   if (NEGATION.test(t)) return none("negacao");
 
-  const youtube = YOUTUBE.test(t);
-  const netflix = NETFLIX.test(t);
+  let youtube = YOUTUBE.test(t);
+  let netflix = NETFLIX.test(t);
+
+  if (!youtube && !netflix) {
+    const fuzzy = fuzzyApp(t);
+    youtube = fuzzy === "YOUTUBE";
+    netflix = fuzzy === "NETFLIX";
+  }
 
   if (youtube !== netflix) {
     // Com verbo ("coloca o YouTube") ou so o nome ("YouTube", "o Netflix").

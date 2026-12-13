@@ -31,12 +31,14 @@ Pipeline:
 
 Cada frase registra quanto áudio se perdeu no caminho (`audioPerdido`); acima de 40% ações reais são bloqueadas e o robô pede para repetir.
 
+Quando o áudio chega ruim, o Whisper costuma escrever "Ivone" como "E aí" ou "E vou". Com fala clara, essas grafias (`WAKE_ALIASES`) sozinhas acordam o robô; seguidas de um comando de TV ("E aí, abre o Netflix") o robô pede para repetir e fica ouvindo, sem executar nada. Nomes de apps mal escritos ("Metflix", "Iutubi") também são reconhecidos.
+
 O servidor escuta o tempo todo: frases ditas durante o processamento entram numa fila (máx. 3, descartadas após 15 s).
 
 ## Logs e depuração
-Formato: `20:03:59.706 INFO  [#1 STT] Transcrito  texto=Ivone. conf=alta logprob=-0.53 ms=469 ganho=7.20`. Cada frase tem um número (`#1`, `#2`…) seguido por VAD → STT → DECISAO → FIRE TV/IA. `LOG_LEVEL=debug` mostra também cada trecho do Whisper, nível do microfone a cada 5 s, expressões enviadas e respostas da IA.
+Log normal: uma linha por frase, por exemplo `20:34:34.377 INFO  [#1] ouvi "Ivone abriu Netflix." -> ACAO NETFLIX  nome=Ivone conf=alta fala=2.6s voz=baixa`. Campos extras só aparecem quando importam: `perdido=86%` (áudio que não chegou do ESP32), `voz=baixa`, `nome=~e ai` (nome aproximado). Problemas do microfone (`[MIC]`) aparecem só quando surgem, são lembrados a cada 5 min e avisam quando somem. `LOG_LEVEL=debug` mostra cada etapa (VAD, trechos do Whisper, decisão, expressões, nível do microfone a cada 5 s).
 
-`DEBUG_AUDIO=true` grava cada frase em `debug/` (`.wav` exatamente como foi ao Whisper + `.json` com VAD, transcrição, segunda tentativa, decisão e tempos; guarda as últimas 200) e liga os logs de debug.
+`DEBUG_AUDIO=true` grava cada frase em `debug/` (`.wav` exatamente como foi ao Whisper + `.json` com VAD, transcrição, decisão e tempos) e guarda só as últimas 10 (`DEBUG_AUDIO_KEEP`). Não muda o nível do log.
 
 ## Diagnóstico do microfone
 O servidor analisa o áudio que chega e o status do firmware e avisa (só quando o problema aparece ou some; `GET /health` mostra o estado atual em `microphone`):

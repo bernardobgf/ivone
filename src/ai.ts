@@ -394,7 +394,7 @@ export async function transcribeWithFallback(
   if (!tryAgain) return { result: first, first };
 
   lastFallbackAt = Date.now();
-  log.info("Nome nao encontrado; segunda tentativa com outro modelo", {
+  log.debug("Nome nao encontrado; segunda tentativa com outro modelo", {
     primeiro: first.raw || "(vazio)",
     modelo: model,
   });
@@ -406,7 +406,7 @@ export async function transcribeWithFallback(
 
     // Nome no meio da frase e conversa sobre alguem, nao chamado.
     if (wake && wake.position !== "meio") {
-      log.info("Segunda tentativa encontrou o nome", { texto: second.text });
+      log.debug("Segunda tentativa encontrou o nome", { texto: second.text });
       return { result: { ...second, confidence: "baixa", fallback: true }, first, second };
     }
 

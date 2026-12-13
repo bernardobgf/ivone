@@ -9,7 +9,7 @@ import { env } from "./config.js";
 import { Vad, FRAME, splitFrames, MAX_FRAMES_PER_MESSAGE } from "./audio.js";
 import { react, transcribeWithFallback, sttPrompt, fallbackModel, type Transcription } from "./ai.js";
 import { WAKE_NAME } from "./personality.js";
-import { decide, type Decision } from "./decide.js";
+import { decide, clearSpeech, type Decision } from "./decide.js";
 import { execute } from "./firestick.js";
 import { logger, enabled } from "./log.js";
 import { debugEnabled, saveUtterance } from "./debug.js";
@@ -43,6 +43,51 @@ const METER_INTERVAL = 5000;
 const FIRE_TV_ENABLED = process.env.FIRE_TV_ENABLED === "true";
 
 const log = logger("SERVIDOR");
+
+/**
+ * Uma linha por frase no log normal:
+ *   #3 ouvi "E ai" -> ignorado (nome nao detectado)  conf=alta fala=1.5s perdido=86%
+ * Os detalhes de cada etapa (VAD, STT, DECISAO) ficam em LOG_LEVEL=debug.
+ */
+function summarize(
+  ulog: ReturnType<typeof logger>,
+  item: { input: string | Buffer; vad?: VadSegment & { lossPct?: number } },
+  t: Transcription | undefined,
+  d: Decision | undefined,
+  meta: Record<string, unknown>,
+  totalMs: number,
+): void {
+  const heardText = t?.raw || t?.text || "";
+  const heard = typeof item.input === "string" ? `texto "${item.input}"` : `ouvi "${heardText}"`;
+
+  let outcome: string;
+  if (!d) outcome = meta.erro ? `ERRO (${meta.erro})` : "nao processado";
+  else if (d.kind === "ignorar") outcome = `ignorado (${d.reason})`;
+  else if (d.kind === "acordar") outcome = "ACORDOU (so o nome)";
+  else if (d.kind === "repetir") outcome = `pediu para repetir (${d.reason})`;
+  else if (d.kind === "acao")
+    outcome = `ACAO ${d.action}${meta.fireTv === "desativado" ? " (Fire TV desativado)" : ""}`;
+  else {
+    const r = meta.reacao as { emotion?: string; reply?: string } | undefined;
+    outcome = `conversa -> ${r?.emotion ?? "?"}${r?.reply ? ` "${r.reply}"` : ""}`;
+  }
+
+  const wake = d && "wake" in d ? d.wake : undefined;
+  const v = item.vad;
+  const lossPct = v?.lossPct ?? 0;
+
+  const fields = {
+    nome: wake ? `${wake.method === "exato" ? "" : "~"}${wake.heard}` : undefined,
+    conf: t && typeof item.input !== "string" && t.text ? t.confidence : undefined,
+    fala: v ? `${(v.durationMs / 1000).toFixed(1)}s` : undefined,
+    perdido: lossPct >= 10 ? `${lossPct}%` : undefined,
+    voz: v && v.avgSpeechLevel < 800 ? "baixa" : undefined,
+    modelo: t?.fallback ? "2a tentativa" : undefined,
+    ms: totalMs,
+  };
+
+  ulog.info(`${heard} -> ${outcome}`, fields);
+}
 
 app.get("/health", (_req, res) => {
   res.json({
@@ -201,7 +246,7 @@ wss.on("connection", (ws, req: { socket?: { remoteAddress?: string } } = {}) => 
 
     awakeUntil = Date.now() + WAKE_TIMEOUT;
 
-    logger("ESCUTA").info(`Ouvindo por ${WAKE_TIMEOUT / 1000} s (pode falar sem o nome)`, {
+    logger("ESCUTA").debug(`Ouvindo por ${WAKE_TIMEOUT / 1000} s (pode falar sem o nome)`, {
       motivo: reason,
     });
 
@@ -209,7 +254,7 @@ wss.on("connection", (ws, req: { socket?: { remoteAddress?: string } } = {}) => 
 
     wakeTimer = setTimeout(() => {
       sleep();
-      logger("ESCUTA").info("Tempo de escuta encerrado");
+      logger("ESCUTA").debug("Tempo de escuta encerrado");
       if (!busy) face("IDLE");
     }, WAKE_TIMEOUT);
   }
@@ -247,7 +292,7 @@ wss.on("connection", (ws, req: { socket?: { remoteAddress?: string } } = {}) => 
     }
 
     if (busy) {
-      logger(`#${id} FILA`).info("Aguardando a frase anterior", { naFila: queue.length });
+      logger(`#${id} FILA`).debug("Aguardando a frase anterior", { naFila: queue.length });
     }
 
     void drain();
@@ -312,7 +357,7 @@ wss.on("connection", (ws, req: { socket?: { remoteAddress?: string } } = {}) => 
           maxNoSpeech: 0,
           ms: 0,
         };
-        ulog.child("TEXTO").info("Recebido", { texto: item.input });
+        ulog.child("TEXTO").debug("Recebido", { texto: item.input });
       } else {
         const stt = ulog.child("STT");
         const { result, second } = await transcribeWithFallback(item.input, {
@@ -326,14 +371,14 @@ wss.on("connection", (ws, req: { socket?: { remoteAddress?: string } } = {}) => 
         const t = transcription!;
 
         if (t.rejected) {
-          stt.info("Descartado", {
+          stt.debug("Descartado", {
             motivo: t.rejected,
             bruto: t.raw || undefined,
             ms: t.ms,
             ganho: t.prep?.gain,
           });
         } else {
-          stt.info("Transcrito", {
+          stt.debug("Transcrito", {
             texto: t.text,
             modelo: t.model,
             tentativa: t.fallback ? "segunda (so o nome vale)" : undefined,
@@ -349,7 +394,7 @@ wss.on("connection", (ws, req: { socket?: { remoteAddress?: string } } = {}) => 
       // Fala picotada (audio perdido no caminho): o texto nao e confiavel.
       const lossPct = item.vad?.lossPct ?? 0;
       if (lossPct >= 40 && transcription.text && transcription.confidence !== "baixa") {
-        ulog.child("STT").warn("Fala picotada: acoes reais bloqueadas para esta frase", {
+        ulog.child("STT").debug("Fala picotada: acoes reais bloqueadas para esta frase", {
           audioPerdido: `${lossPct}%`,
           confOriginal: transcription.confidence,
         });
@@ -366,6 +411,8 @@ wss.on("connection", (ws, req: { socket?: { remoteAddress?: string } } = {}) => 
         confidence: transcription.confidence,
         awake: wasAwake,
         rejected: transcription.rejected,
+        raw: transcription.raw,
+        clearSpeech: clearSpeech(item.vad),
       });
 
       meta.decisao = decision;
@@ -376,19 +423,19 @@ wss.on("connection", (ws, req: { socket?: { remoteAddress?: string } } = {}) => 
 
       switch (decision.kind) {
         case "ignorar":
-          dlog.info("Ignorado", { motivo: decision.reason, nome });
+          dlog.debug("Ignorado", { motivo: decision.reason, nome });
           if (!isAwake()) face("IDLE");
           return;
 
         case "acordar":
-          dlog.info("So o nome", { nome });
+          dlog.debug("So o nome", { nome });
           authorized = true;
           wake(`nome ${nome}`);
           return;
 
         case "repetir":
           authorized = true;
-          dlog.info("Nao entendi com seguranca, pedindo para repetir", {
+          dlog.debug("Nao entendi com seguranca, pedindo para repetir", {
             motivo: decision.reason,
             comando: decision.command,
             nome,
@@ -410,7 +457,7 @@ wss.on("connection", (ws, req: { socket?: { remoteAddress?: string } } = {}) => 
         case "acao":
         case "conversa":
           authorized = true;
-          dlog.info(decision.kind === "acao" ? "Comando" : "Conversa", {
+          dlog.debug(decision.kind === "acao" ? "Comando" : "Conversa", {
             comando: decision.command,
             acao: decision.kind === "acao" ? decision.action : undefined,
             regra: decision.kind === "acao" ? decision.rule : undefined,
@@ -431,7 +478,8 @@ wss.on("connection", (ws, req: { socket?: { remoteAddress?: string } } = {}) => 
           const t0 = performance.now();
           try {
             await execute(decision.action);
-            tv.info("Executado", { acao: decision.action, ms: Math.round(performance.now() - t0) });
+            meta.fireTv = "executado";
+            tv.debug("Executado", { acao: decision.action, ms: Math.round(performance.now() - t0) });
           } catch (error) {
             tv.error("Falha ao executar", { acao: decision.action, erro: error });
             reply = "Não consegui falar com a TV.";
@@ -441,7 +489,8 @@ wss.on("connection", (ws, req: { socket?: { remoteAddress?: string } } = {}) => 
             return;
           }
         } else {
-          tv.info("Reconhecido, mas FIRE_TV_ENABLED=false (nada executado)", {
+          meta.fireTv = "desativado";
+          tv.debug("Reconhecido, mas FIRE_TV_ENABLED=false (nada executado)", {
             acao: decision.action,
           });
           reply = "Comando reconhecido. Fire TV desativado.";
@@ -461,7 +510,7 @@ wss.on("connection", (ws, req: { socket?: { remoteAddress?: string } } = {}) => 
 
       meta.reacao = { ...reaction, fonte: source };
 
-      ulog.child("IA").info("Reacao", {
+      ulog.child("IA").debug("Reacao", {
         emocao: reaction.emotion,
         resposta: reaction.reply,
         fonte: source,
@@ -486,7 +535,7 @@ wss.on("connection", (ws, req: { socket?: { remoteAddress?: string } } = {}) => 
       const total = Math.round(performance.now() - started);
       meta.tempoTotalMs = total;
 
-      ulog.debug("Concluido", { totalMs: total, sttMs: transcription?.ms || undefined });
+      summarize(ulog, item, transcription, decision, meta, total);
 
       if (!isAwake()) clearTimeout(wakeTimer);
 
@@ -499,6 +548,13 @@ wss.on("connection", (ws, req: { socket?: { remoteAddress?: string } } = {}) => 
   // -------------------------------------------------------------------------
 
   const vadLog = logger("VAD");
+  const warnedAt = new Map<string, number>();
+  const once = (key: string, everyMs = 5 * 60_000) => {
+    const last = warnedAt.get(key) ?? 0;
+    if (Date.now() - last < everyMs) return false;
+    warnedAt.set(key, Date.now());
+    return true;
+  };
   let activatedAtCapture = false;
   let calibrationLogged = false;
 
@@ -512,7 +568,7 @@ wss.on("connection", (ws, req: { socket?: { remoteAddress?: string } } = {}) => 
       activatedAtCapture = isAwake();
       speechStartAt = Date.now();
       speechStartFrames = totalFrames;
-      vadLog.info("Fala comecou", {
+      vadLog.debug("Fala comecou", {
         nivel: info.level,
         limiar: info.start,
         ruido: info.noise,
@@ -529,7 +585,7 @@ wss.on("connection", (ws, req: { socket?: { remoteAddress?: string } } = {}) => 
         wallMs >= 1000 ? Math.max(0, Math.min(100, Math.round(100 * (1 - receivedMs / wallMs)))) : 0;
 
       const id = enqueue(pcm, activatedAtCapture, { ...info, lossPct });
-      logger(`#${id} VAD`).info("Frase capturada", {
+      logger(`#${id} VAD`).debug("Frase capturada", {
         duracaoMs: info.durationMs,
         audioPerdido: lossPct >= 10 ? `${lossPct}%` : undefined,
         falaMs: info.speechMs,
@@ -539,7 +595,9 @@ wss.on("connection", (ws, req: { socket?: { remoteAddress?: string } } = {}) => 
         fim: info.reason,
       });
 
-      if (lossPct >= 20) {
+      // Avisos de qualidade: no maximo um de cada a cada 5 min (o resumo
+      // de cada frase ja mostra perdido=% e voz=baixa).
+      if (lossPct >= 20 && once("perda")) {
         vadLog.error(
           `Fala chegou picotada: ${lossPct}% do audio nao chegou ao servidor (o Whisper vai ouvir outra coisa)`,
           {
@@ -551,7 +609,7 @@ wss.on("connection", (ws, req: { socket?: { remoteAddress?: string } } = {}) => 
         );
       }
 
-      if (info.avgSpeechLevel < 800) {
+      if (info.avgSpeechLevel < 800 && once("voz-baixa")) {
         vadLog.warn(
           "Voz chegando baixa: aproxime-se do microfone ou aumente o ganho no firmware",
           { nivelMedio: info.avgSpeechLevel, recomendado: ">= 1000" },
@@ -775,7 +833,7 @@ server.listen(env.PORT, env.HOST, () => {
     nome: WAKE_NAME,
     promptWhisper: sttPrompt(),
     segundaTentativa: fallbackModel() || "desligada",
-    logs: process.env.LOG_LEVEL || (debugEnabled() ? "debug" : "info"),
+    logs: process.env.LOG_LEVEL || "info",
     gravacoes: debugEnabled() ? "debug/" : "desligadas",
   });
 });

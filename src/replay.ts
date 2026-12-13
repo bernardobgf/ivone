@@ -35,7 +35,7 @@ const { Vad, readWav, FRAME } = await import("./audio.js");
 const { transcribeWithFallback } = await import("./ai.js");
 const { MicHealth } = await import("./mic-health.js");
 type VadSegment = import("./audio.js").VadSegment;
-const { decide } = await import("./decide.js");
+const { decide, clearSpeech } = await import("./decide.js");
 const { env } = await import("./config.js");
 
 type Expectation = { phrase?: string; kind: string; action: string };
@@ -192,7 +192,14 @@ for (const file of files) {
         cooldownMs: 0,
       });
       if (t.fallback) calls++;
-      const d = decide({ text: t.text, confidence: t.confidence, awake, rejected: t.rejected });
+      const d = decide({
+        text: t.text,
+        confidence: t.confidence,
+        awake,
+        rejected: t.rejected,
+        raw: first.raw,
+        clearSpeech: cap.vad ? clearSpeech(cap.vad) : true,
+      });
       const action = "action" in d ? d.action : "NONE";
       const wake = "wake" in d && d.wake ? ` nome=${d.wake.method}:"${d.wake.heard}"` : "";
 
