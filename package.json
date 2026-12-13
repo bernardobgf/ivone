@@ -11,7 +11,8 @@
     "test": "tsx --test tests/*.test.ts",
     "simulate": "tsx src/simulate.ts",
     "replay": "tsx src/replay.ts",
-    "diagnose": "tsx src/replay.ts --sem-stt --verbose"
+    "diagnose": "tsx src/replay.ts --sem-stt --verbose",
+    "tv": "tsx src/tv.ts"
   },
   "dependencies": {
     "express": "^5.1.0",

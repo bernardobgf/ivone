@@ -27,6 +27,11 @@ export const actions = [
   "OK",
   "YOUTUBE",
   "NETFLIX",
+  "POWER_ON",
+  "POWER_OFF",
+  "VOLUME_UP",
+  "VOLUME_DOWN",
+  "MUTE",
 ] as const;
 
 export const reactionSchema = z.object({
@@ -337,6 +342,36 @@ export function matchAction(text: string): ActionMatch {
       };
     }
     return none("app sem verbo");
+  }
+
+  // TV e volume: antes das direcoes ("sobe o volume" nao e "pra cima").
+  if (count <= 7) {
+    const tv = /\b(tv|teve|tevê|televisao|televisor|tela)\b/.test(t);
+
+    if (/\b(desliga|desligue|desligar|apaga|apague|apagar)\b/.test(t) && (tv || count <= 2)) {
+      return { action: "POWER_OFF", rule: "desligar tv" };
+    }
+    if (/\b(liga|ligue|ligar|acende|acenda|acender)\b/.test(t) && (tv || count <= 2)) {
+      return { action: "POWER_ON", rule: "ligar tv" };
+    }
+
+    if (/\b(muta|mute|mutar|silencia|silencie|silenciar|mudo)\b|\b(tira|tire|corta|corte) o (som|audio|volume)\b|\bsem som\b/.test(t)) {
+      return { action: "MUTE", rule: "mudo" };
+    }
+
+    const volume = /\b(volume|som|audio)\b/.test(t);
+    if (
+      (volume && /\b(aumenta|aumente|aumentar|sobe|suba|subir|mais|cima|alto|maior)\b/.test(t)) ||
+      /\bmais alto\b/.test(t)
+    ) {
+      return { action: "VOLUME_UP", rule: "volume +" };
+    }
+    if (
+      (volume && /\b(abaixa|abaixe|abaixar|diminui|diminua|diminuir|baixa|baixe|baixar|desce|desca|reduz|reduza|menos|baixo|menor)\b/.test(t)) ||
+      /\bmais baixo\b/.test(t)
+    ) {
+      return { action: "VOLUME_DOWN", rule: "volume -" };
+    }
   }
 
   if (

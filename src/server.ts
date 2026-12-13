@@ -6,11 +6,11 @@ import { WebSocketServer, WebSocket } from "ws";
 import { z } from "zod";
 
 import { env } from "./config.js";
-import { Vad, FRAME, splitFrames, MAX_FRAMES_PER_MESSAGE } from "./audio.js";
+import { Vad, FRAME, FrameJoiner, splitFrames, MAX_FRAMES_PER_MESSAGE } from "./audio.js";
 import { react, transcribeWithFallback, sttPrompt, fallbackModel, type Transcription } from "./ai.js";
 import { WAKE_NAME } from "./personality.js";
 import { decide, clearSpeech, type Decision } from "./decide.js";
-import { execute } from "./firestick.js";
+import { execute, explainAdbError, startFireTvMonitor, fireTvStatus } from "./firestick.js";
 import { logger, enabled } from "./log.js";
 import { debugEnabled, saveUtterance } from "./debug.js";
 import { MicHealth, IssueTracker, type MicIssue, type FirmwareStatus } from "./mic-health.js";
@@ -66,7 +66,9 @@ function summarize(
   else if (d.kind === "acordar") outcome = "ACORDOU (so o nome)";
   else if (d.kind === "repetir") outcome = `pediu para repetir (${d.reason})`;
   else if (d.kind === "acao")
-    outcome = `ACAO ${d.action}${meta.fireTv === "desativado" ? " (Fire TV desativado)" : ""}`;
+    outcome = meta.erroFireTv
+      ? `ACAO ${d.action} FALHOU (${meta.erroFireTv})`
+      : `ACAO ${d.action} (${meta.fireTv === "desativado" ? "Fire TV DESATIVADA: nada enviado" : meta.fireTv ?? "?"})`;
   else {
     const r = meta.reacao as { emotion?: string; reply?: string } | undefined;
     outcome = `conversa -> ${r?.emotion ?? "?"}${r?.reply ? ` "${r.reply}"` : ""}`;
@@ -96,6 +98,7 @@ app.get("/health", (_req, res) => {
     aiConfigured: !!env.GROQ_API_KEY,
     wakeWord: WAKE_NAME,
     fireTvEnabled: FIRE_TV_ENABLED,
+    fireTv: fireTvStatus(),
     debugAudio: debugEnabled(),
     microphone: micState,
   });
@@ -199,6 +202,8 @@ wss.on("connection", (ws, req: { socket?: { remoteAddress?: string } } = {}) => 
 
   // Diagnostico fisico do microfone.
   const mic = new MicHealth();
+  // Suaviza os degraus entre frames (pipocos de audio perdido).
+  const joiner = new FrameJoiner();
   const micIssues = new IssueTracker();
   const micLog = logger("MIC");
   micState = { status: "aguardando audio", issues: [] };
@@ -477,13 +482,19 @@ wss.on("connection", (ws, req: { socket?: { remoteAddress?: string } } = {}) => 
         if (FIRE_TV_ENABLED) {
           const t0 = performance.now();
           try {
-            await execute(decision.action);
-            meta.fireTv = "executado";
-            tv.debug("Executado", { acao: decision.action, ms: Math.round(performance.now() - t0) });
+            const r = await execute(decision.action);
+            meta.fireTv = r.verified === false ? "executado (app nao confirmado na tela)" : "executado";
+            tv.debug("Executado", {
+              acao: decision.action,
+              app: r.detail,
+              naTela: r.verified,
+              ms: Math.round(performance.now() - t0),
+            });
           } catch (error) {
-            tv.error("Falha ao executar", { acao: decision.action, erro: error });
-            reply = "Não consegui falar com a TV.";
-            meta.erroFireTv = error instanceof Error ? error.message : String(error);
+            const e = explainAdbError(error);
+            tv.error(`Falha ao executar ${decision.action}: ${e.message}`, { verificar: e.fix });
+            reply = e.code === "SEM_APP" ? "Esse app não está instalado na TV." : "Não consegui falar com a TV.";
+            meta.erroFireTv = e.message;
             send({ type: "reaction", emotion: "SAD", action: "NONE", reply });
             face("SAD", REACTION_DURATION);
             return;
@@ -662,6 +673,7 @@ wss.on("connection", (ws, req: { socket?: { remoteAddress?: string } } = {}) => 
 
     // Problemas fisicos do microfone: loga so quando aparecem/somem.
     const fps = sinceConnect > METER_INTERVAL * 1.5 ? Math.round(frames / (METER_INTERVAL / 1000)) : undefined;
+    mic.noteJoins(joiner.takeJoins(), METER_INTERVAL / 1000);
     const report = micIssues.update(mic.evaluate(fps));
 
     for (const issue of [...report.added, ...report.reminded]) {
@@ -750,7 +762,7 @@ wss.on("connection", (ws, req: { socket?: { remoteAddress?: string } } = {}) => 
 
           // Sempre escuta, mesmo processando: o robo nao tem voz
           // (sem TTS), entao nao ha risco de ouvir a si mesmo.
-          vad.push(b);
+          vad.push(joiner.process(b));
         }
 
         return;
@@ -836,4 +848,5 @@ server.listen(env.PORT, env.HOST, () => {
     logs: process.env.LOG_LEVEL || "info",
     gravacoes: debugEnabled() ? "debug/" : "desligadas",
   });
+  startFireTvMonitor();
 });

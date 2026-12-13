@@ -22,6 +22,83 @@ export function splitFrames(message: Buffer): Buffer[] | null {
   return frames;
 }
 
+/**
+ * Remove os "pipocos" das emendas entre frames.
+ *
+ * Quando um ou mais frames de 20 ms se perdem (ESP32/rede), o frame seguinte
+ * comeca num ponto da onda diferente de onde o anterior parou: esse degrau
+ * vira um estalo a cada emenda. Na gravacao real do robo o salto medio nas
+ * emendas era 8x maior que entre amostras vizinhas.
+ *
+ * Aqui cada frame e comparado com a continuacao prevista do anterior; se o
+ * degrau for anormal, ele e desfeito com uma rampa suave de 3 ms. Audio
+ * continuo (sem perdas) passa intacto.
+ */
+export class FrameJoiner {
+  private last = 0;
+  private prev = 0;
+  private started = false;
+  private typical = 30;
+  /** Emendas corrigidas desde o ultimo takeJoins(). */
+  private joins = 0;
+
+  static readonly RAMP = 48; // 3 ms
+
+  process(frame: Buffer): Buffer {
+    const n = frame.length >> 1;
+    if (n < FrameJoiner.RAMP) return frame;
+
+    const x = new Int16Array(n);
+    // Tamanho tipico do erro de previsao linear (2a diferenca) no frame.
+    let errSum = 0;
+    for (let i = 0; i < n; i++) {
+      x[i] = frame.readInt16LE(i * 2);
+      if (i >= 2) errSum += Math.abs(x[i] - 2 * x[i - 1] + x[i - 2]);
+    }
+    const inner = errSum / (n - 2);
+
+    let changed = false;
+
+    if (this.started) {
+      // Continuacao prevista (extrapolacao linear) e o erro na emenda,
+      // comparado ao erro tipico dentro dos frames.
+      const predicted = this.last + (this.last - this.prev);
+      const jump = x[0] - predicted;
+      const typical = Math.max(this.typical, inner, 15);
+
+      if (Math.abs(jump) > 8 * typical && Math.abs(jump) > 150) {
+        for (let i = 0; i < FrameJoiner.RAMP; i++) {
+          const w = 0.5 * (1 + Math.cos((Math.PI * i) / FrameJoiner.RAMP));
+          x[i] = Math.max(-32768, Math.min(32767, Math.round(x[i] - jump * w)));
+        }
+        this.joins++;
+        changed = true;
+      }
+    }
+
+    this.typical = this.started ? this.typical * 0.95 + inner * 0.05 : inner;
+    this.prev = x[n - 2];
+    this.last = x[n - 1];
+    this.started = true;
+
+    if (!changed) return frame;
+    const out = Buffer.alloc(frame.length);
+    for (let i = 0; i < n; i++) out.writeInt16LE(x[i], i * 2);
+    return out;
+  }
+
+  takeJoins(): number {
+    const j = this.joins;
+    this.joins = 0;
+    return j;
+  }
+
+  reset(): void {
+    this.started = false;
+    this.joins = 0;
+  }
+}
+
 export function rms(b: Buffer): number {
   if (!b.length || b.length % 2 !== 0) {
     return 0;

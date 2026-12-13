@@ -149,6 +149,13 @@ export class MicHealth {
   }
 
   /** Status periodico enviado pelo firmware ({"type":"status",...}). */
+  private joinsPerSecond = 0;
+
+  /** Emendas com degrau (pipocos) corrigidas pelo FrameJoiner. */
+  noteJoins(joins: number, seconds: number): void {
+    this.joinsPerSecond = seconds > 0 ? joins / seconds : 0;
+  }
+
   firmwareStatus(status: FirmwareStatus): void {
     this.firmware = status;
     this.firmwareAt = Date.now();
@@ -220,6 +227,21 @@ export class MicHealth {
    */
   evaluate(framesPerSecond?: number): MicIssue[] {
     const issues: MicIssue[] = [];
+
+    if (this.joinsPerSecond >= 2) {
+      const lossy = framesPerSecond !== undefined && framesPerSecond > 0 && framesPerSecond < 45;
+      issues.push({
+        code: "PIPOCOS",
+        severity: "alerta",
+        message: `${this.joinsPerSecond.toFixed(1)} emendas com estalo por segundo (frames de audio faltando)`,
+        fix: lossy
+          ? "Audio se perdendo no caminho: veja o alerta FRAMES/REDE."
+          : "O ESP32 esta descartando frames (fila cheia ou I2S travando). Veja no Serial 'descartados' e " +
+            "'Lidos/s'; se os dois estiverem bons, e mau contato/energia no microfone. Os estalos ja sao " +
+            "suavizados no servidor.",
+        data: { emendasPorSegundo: Number(this.joinsPerSecond.toFixed(1)) },
+      });
+    }
     const n = this.frames;
     const fw = Date.now() - this.firmwareAt < 15000 ? this.firmware : undefined;
 

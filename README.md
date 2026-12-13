@@ -40,6 +40,9 @@ Log normal: uma linha por frase, por exemplo `20:34:34.377 INFO  [#1] ouvi "Ivon
 
 `DEBUG_AUDIO=true` grava cada frase em `debug/` (`.wav` exatamente como foi ao Whisper + `.json` com VAD, transcrição, decisão e tempos) e guarda só as últimas 10 (`DEBUG_AUDIO_KEEP`). Não muda o nível do log.
 
+## Pipocos
+Quando frames de 20 ms se perdem, cada emenda vira um estalo. O servidor compara cada frame com a continuação prevista do anterior e desfaz degraus anormais com uma rampa de 3 ms (gravação real: salto nas emendas caiu de 219 para 40; áudio contínuo passa intacto). Mais de 2 emendas/s geram o alerta `PIPOCOS`. Isso tira o estalo, mas não recupera a fala que não chegou: a correção de verdade é o firmware `ivone-3` sem perdas.
+
 ## Diagnóstico do microfone
 O servidor analisa o áudio que chega e o status do firmware e avisa (só quando o problema aparece ou some; `GET /health` mostra o estado atual em `microphone`):
 
@@ -71,7 +74,22 @@ A gravação real do robô (`tests/audio/mic/real-gravacao-robo.wav`) mostra INT
 Privacidade: áudio contínuo circula na LAN; trechos detectados são enviados à Groq. Sem persistência local (exceto `DEBUG_AUDIO`). Não exponha a porta 3000 à internet; WS sem TLS apenas para rede privada confiável.
 
 ## Fire TV
-Opcional: instalar Android platform-tools, habilitar depuração ADB na Fire TV, autorizar computador, executar `adb connect IP:5555`, verificar `adb devices`, configurar FIRE_TV_ADDRESS=IP:5555. Apps/pacotes variam por aparelho. Ações limitadas a lista fixa, nome obrigatório; reconhecimento de nome não é autenticação de voz. Não usar para ações sensíveis. Desabilitar ADB quando não utilizado.
+1. Instale o [Android SDK Platform-Tools](https://developer.android.com/tools/releases/platform-tools), extraia em `C:\platform-tools` (`ADB_PATH=C:/platform-tools/adb.exe`).
+2. Na Fire TV: Configurações > Minha Fire TV > Opções do desenvolvedor > Depuração ADB = ligada. O IP fica em Minha Fire TV > Sobre > Rede (`FIRE_TV_ADDRESS=IP:5555`).
+3. `FIRE_TV_ENABLED=true` no `.env`. Com `false` os comandos são só reconhecidos e nada vai para a TV (o servidor avisa isso ao iniciar).
+4. `npm run tv -- status`: na primeira vez aceite "Permitir depuração" na tela da TV (marque "Sempre permitir").
+5. `npm run tv -- netflix` (ou `todas`) testa as ações sem falar com o robô.
+
+O servidor conecta sozinho, confere a TV a cada minuto (loga só mudanças), reconecta se ela dormir/reiniciar e tenta o comando de novo. Apps são abertos pelo pacote instalado (Netflix `com.netflix.ninja`; YouTube `com.amazon.firetv.youtube` ou `com.google.android.youtube.tv`) com a categoria `LEANBACK_LAUNCHER` da Fire TV (o antigo `-c LAUNCHER` podia não abrir nada sem dar erro); antes a TV é acordada e depois o servidor confere se o app ficou na tela. Erros viram causa + solução (ADB ausente, TV não autorizada, TV desligada/IP errado, app não instalado).
+
+| Ação | Exemplos |
+|---|---|
+| NETFLIX / YOUTUBE | "Ivone, abre o Netflix", "coloca o YouTube" |
+| POWER_ON / POWER_OFF | "liga a TV", "desliga a televisão" (HDMI-CEC) |
+| VOLUME_UP / VOLUME_DOWN / MUTE | "aumenta o volume", "abaixa o som", "tira o som" |
+| PLAY_PAUSE, HOME, BACK, UP/DOWN/LEFT/RIGHT, OK | "pausa", "tela inicial", "volta", "pra cima", "ok" |
+
+Ações limitadas a essa lista, nome obrigatório; reconhecimento de nome não é autenticação de voz. Não usar para ações sensíveis. Desabilitar ADB quando não utilizado.
 
 ## Limitações
 Sem TTS, memória persistente, wake word local (o nome depende do Whisper) ou VAD neural. Modelos Groq configuráveis e sujeitos a disponibilidade. Não há garantia de reconhecimento de destinatário da fala. Testar com hardware real antes de uso contínuo.

@@ -501,3 +501,167 @@ test("misheard app names still match", () => {
     assert.equal(matchAction(t).action, "NONE", t);
   }
 });
+
+// --- Pipocos: emendas entre frames -----------------------------------------------
+
+import { FrameJoiner } from "../src/audio.js";
+
+function sineFrames(count: number, freq = 220, amp = 3000, skip: number[] = []): Buffer[] {
+  const out: Buffer[] = [];
+  for (let f = 0; f < count; f++) {
+    if (skip.includes(f)) continue; // frame perdido
+    const b = Buffer.alloc(FRAME);
+    for (let i = 0; i < FRAME / 2; i++) {
+      const n = f * (FRAME / 2) + i;
+      b.writeInt16LE(Math.round(amp * Math.sin((2 * Math.PI * freq * n) / 16000)), i * 2);
+    }
+    out.push(b);
+  }
+  return out;
+}
+
+test("frame joiner leaves continuous audio untouched", () => {
+  const j = new FrameJoiner();
+  for (const f of sineFrames(100)) assert.equal(j.process(f), f);
+  assert.equal(j.takeJoins(), 0);
+});
+
+test("frame joiner smooths the click left by a lost frame", () => {
+  const j = new FrameJoiner();
+  // 223 Hz: cada frame perdido deixa um degrau grande na emenda.
+  const frames = sineFrames(40, 223, 8000, [10, 20, 21, 30]);
+  const out = frames.map((f) => j.process(f));
+  assert.ok(j.takeJoins() >= 3);
+
+  const jump = (a: Buffer, b: Buffer) => Math.abs(b.readInt16LE(0) - a.readInt16LE(FRAME - 2));
+  const worstBefore = Math.max(...frames.slice(1).map((f, i) => jump(frames[i], f)));
+  const worstAfter = Math.max(...out.slice(1).map((f, i) => jump(out[i], f)));
+  assert.ok(worstBefore > 3000, `antes ${worstBefore}`);
+  assert.ok(worstAfter < 1000, `depois ${worstAfter}`);
+});
+
+test("mic: frequent pops are reported", () => {
+  const h = new MicHealth();
+  for (const f of repeat(50, () => noiseFrame(80))) h.push(f);
+  h.noteJoins(20, 5);
+  assert.ok(h.evaluate(50).some((i) => i.code === "PIPOCOS"));
+  h.noteJoins(0, 5);
+  assert.ok(!h.evaluate(50).some((i) => i.code === "PIPOCOS"));
+});
+
+// --- Comandos de TV ---------------------------------------------------------------
+
+test("TV power, volume and mute commands", () => {
+  for (const [t, a] of [
+    ["Ivone, liga a TV", "POWER_ON"],
+    ["Ivone, liga a televisão", "POWER_ON"],
+    ["Ivone, liga", "POWER_ON"],
+    ["Ivone, desliga a TV", "POWER_OFF"],
+    ["Ivone, desliga", "POWER_OFF"],
+    ["Ivone, aumenta o volume", "VOLUME_UP"],
+    ["Ivone, sobe o volume", "VOLUME_UP"],
+    ["Ivone, mais alto", "VOLUME_UP"],
+    ["Ivone, abaixa o volume", "VOLUME_DOWN"],
+    ["Ivone, diminui o som", "VOLUME_DOWN"],
+    ["Ivone, volume pra baixo", "VOLUME_DOWN"],
+    ["Ivone, tira o som", "MUTE"],
+    ["Ivone, silencia", "MUTE"],
+    ["Ivone, liga o Netflix", "NETFLIX"],
+    ["Ivone, sobe", "UP"],
+  ] as const) {
+    assert.equal(matchAction(t).action, a, t);
+  }
+  for (const t of [
+    "Ivone, não desliga a TV",
+    "Ivone, liga pra minha mãe depois",
+    "Ivone, apaga a luz do quarto",
+    "Ivone, acorda",
+  ]) {
+    assert.equal(matchAction(t).action, "NONE", t);
+  }
+});
+
+test("adb errors become a cause and a fix", async () => {
+  const { explainAdbError } = await import("../src/firestick.js");
+  assert.equal(explainAdbError(Object.assign(new Error("spawn adb ENOENT"), { code: "ENOENT" })).code, "SEM_ADB");
+  assert.equal(explainAdbError({ stdout: "failed to authenticate to 192.168.0.5:5555" }).code, "NAO_AUTORIZADO");
+  assert.equal(
+    explainAdbError({ stdout: "cannot connect to 192.168.0.5:5555: No connection could be made (10061)" }).code,
+    "SEM_RESPOSTA",
+  );
+  assert.equal(explainAdbError({ stderr: "error: device offline" }).code, "OFFLINE");
+  assert.equal(explainAdbError({ stderr: "error: device '192.168.0.5:5555' not found" }).code, "DESCONECTADA");
+});
+
+// --- Fire TV com ADB simulado ------------------------------------------------------
+
+test("fire tv: connects, opens Netflix with the Fire TV launcher and reconnects when offline", async () => {
+  const ft = await import("../src/firestick.js");
+  process.env.FIRE_TV_ADDRESS ??= "";
+  const { env } = await import("../src/config.js");
+  (env as { FIRE_TV_ADDRESS: string }).FIRE_TV_ADDRESS = "192.168.0.5:5555";
+
+  let connected = false;
+  let offlineOnce = true;
+  const calls: string[] = [];
+  const fail = (stderr: string) => Promise.reject(Object.assign(new Error("adb failed"), { stdout: "", stderr }));
+
+  ft._setAdbRunner(async (args) => {
+    const cmd = args.join(" ");
+    calls.push(cmd);
+    if (args[0] === "connect") {
+      connected = true;
+      return { stdout: "connected to 192.168.0.5:5555", stderr: "" };
+    }
+    if (args[0] === "disconnect") return { stdout: "", stderr: "" };
+    if (args.includes("get-state")) return connected ? { stdout: "device", stderr: "" } : fail("error: device not found");
+    if (args.includes("shell")) {
+      if (!connected) return fail("error: device '192.168.0.5:5555' not found");
+      if (cmd.includes("keyevent 224") && offlineOnce) {
+        offlineOnce = false;
+        connected = false;
+        return fail("error: device offline");
+      }
+      if (cmd.includes("pm list packages")) return { stdout: "package:com.netflix.ninja\npackage:com.amazon.tv.launcher\n", stderr: "" };
+      // Como numa Fire TV real: so a categoria LEANBACK abre o app.
+      if (cmd.includes("monkey") && cmd.includes(".LAUNCHER")) return fail("** No activities found to run, monkey aborted.");
+      if (cmd.includes("monkey")) return { stdout: "Events injected: 1", stderr: "" };
+      if (cmd.includes("dumpsys window")) return { stdout: "  mCurrentFocus=Window{1 u0 com.netflix.ninja/.MainActivity}", stderr: "" };
+      return { stdout: "", stderr: "" };
+    }
+    return { stdout: "", stderr: "" };
+  });
+
+  try {
+    const r = await ft.execute("NETFLIX");
+    assert.equal(r.detail, "com.netflix.ninja");
+    assert.equal(r.verified, true);
+    assert.ok(calls.some((c) => c.startsWith("connect")), "conectou sozinho");
+    assert.ok(calls.filter((c) => c.startsWith("connect")).length >= 2, "reconectou apos offline");
+    assert.ok(calls.some((c) => c.includes("LEANBACK_LAUNCHER")));
+
+    await ft.execute("VOLUME_UP");
+    assert.ok(calls.at(-1)!.endsWith("input keyevent 24"));
+
+    await assert.rejects(ft.execute("YOUTUBE"), (e: Error & { code?: string }) => e.code === "SEM_APP");
+  } finally {
+    ft._setAdbRunner();
+  }
+});
+
+test("fire tv: unauthorized TV gives a clear fix", async () => {
+  const ft = await import("../src/firestick.js");
+  ft._setAdbRunner(async (args) => {
+    if (args[0] === "connect") return { stdout: "failed to authenticate to 192.168.0.5:5555", stderr: "" };
+    if (args[0] === "version") return { stdout: "Android Debug Bridge version 1.0.41", stderr: "" };
+    return Promise.reject(Object.assign(new Error("x"), { stdout: "", stderr: "error: device unauthorized." }));
+  });
+  try {
+    const s = await ft.checkFireTv();
+    assert.equal(s.ok, false);
+    assert.equal(s.code, "NAO_AUTORIZADO");
+    assert.match(s.fix ?? "", /Permitir/);
+  } finally {
+    ft._setAdbRunner();
+  }
+});
