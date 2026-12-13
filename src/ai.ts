@@ -1,18 +1,19 @@
 import { env } from "./config.js";
-import { wav, prepareForStt } from "./audio.js";
-import { writeFile } from "node:fs/promises";
+import { wav, prepareForStt, type SttPrep, type VadSegment } from "./audio.js";
+import { logger, type Logger } from "./log.js";
 
 import {
   localReaction,
   idleReaction,
   normalize,
-  named,
+  findWakeWord,
   WAKE_NAME,
-  resolveAction,
   reactionSchema,
   emotions,
   type Reaction,
 } from "./personality.js";
+
+const baseLog = logger("IA");
 
 type WhisperSegment = {
   text?: string;
@@ -26,61 +27,86 @@ type WhisperResponse = {
   segments?: WhisperSegment[];
 };
 
-async function request(path: string, body: BodyInit, contentType?: string) {
-  const response = await fetch(`https://api.groq.com/openai/v1/${path}`, {
-    method: "POST",
+// ---------------------------------------------------------------------------
+// HTTP
+// ---------------------------------------------------------------------------
 
-    headers: {
-      Authorization: `Bearer ${env.GROQ_API_KEY}`,
-
-      ...(contentType ? { "Content-Type": contentType } : {}),
-    },
-
-    body,
-
-    signal: AbortSignal.timeout(20000),
-  });
-
-  if (!response.ok) {
-    const error = await response.text();
-
-    throw new Error(`Groq HTTP ${response.status}: ${error}`);
+class GroqError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+    readonly retryAfterMs = 0,
+  ) {
+    super(message);
   }
-
-  return response.json();
 }
 
-function validSegment(segment: WhisperSegment): boolean {
-  if (process.env.DEBUG_AUDIO === "true") {
-    console.log("[WHISPER SEGMENT]", {
-      text: segment.text,
-      noSpeech: segment.no_speech_prob,
-      confidence: segment.avg_logprob,
-      compression: segment.compression_ratio,
-    });
+async function request(
+  path: string,
+  body: () => BodyInit,
+  contentType?: string,
+  log: Logger = baseLog,
+) {
+  const MAX_TRIES = 3;
+
+  for (let attempt = 1; ; attempt++) {
+    try {
+      const response = await fetch(`https://api.groq.com/openai/v1/${path}`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${env.GROQ_API_KEY}`,
+          ...(contentType ? { "Content-Type": contentType } : {}),
+        },
+        body: body(),
+        signal: AbortSignal.timeout(20000),
+      });
+
+      if (!response.ok) {
+        const retryAfter = Number(response.headers.get("retry-after") ?? 0) * 1000;
+        const detail = (await response.text()).slice(0, 300);
+        throw new GroqError(`Groq HTTP ${response.status}: ${detail}`, response.status, retryAfter);
+      }
+
+      return await response.json();
+    } catch (error) {
+      const status = error instanceof GroqError ? error.status : 0;
+
+      // Tenta de novo em erro de rede, limite (429) ou falha do servidor (5xx).
+      const retryable = status === 0 || status === 429 || status >= 500;
+
+      if (!retryable || attempt >= MAX_TRIES) throw error;
+
+      const wait = Math.min(
+        5000,
+        (error instanceof GroqError && error.retryAfterMs) || 400 * attempt,
+      );
+
+      log.warn("Falha na Groq, tentando de novo", {
+        caminho: path,
+        tentativa: attempt,
+        status: status || "rede",
+        esperaMs: wait,
+        erro: error instanceof Error ? error.message : String(error),
+      });
+
+      await new Promise((r) => setTimeout(r, wait));
+    }
   }
+}
 
-  const noSpeech = segment.no_speech_prob ?? 0;
-  const logprob = segment.avg_logprob ?? 0;
+// ---------------------------------------------------------------------------
+// Transcricao
+// ---------------------------------------------------------------------------
 
-  // Whisper diz que nao ha fala e tambem nao confia no texto.
-  if (noSpeech > 0.6 && logprob < -0.8) {
-    return false;
-  }
-
-  // Confianca muito baixa: quase sempre texto inventado.
-  if (logprob < -1.5) {
-    return false;
-  }
-
-  if (
-    typeof segment.compression_ratio === "number" &&
-    segment.compression_ratio > 2.4
-  ) {
-    return false;
-  }
-
-  return true;
+/**
+ * Prompt do Whisper: SO o nome. Testado com tests/audio:
+ * - sem prompt, "Ivone" virava "E vou", "E o sonho", "Rony"...;
+ * - com lista de palavras ("Netflix, YouTube, Fire Stick"), o Whisper
+ *   repetia a lista quando o audio era ruim (texto que ninguem falou);
+ * - so com "Ivone." o nome foi reconhecido e o ruido nao virou "Ivone".
+ */
+export function sttPrompt(): string {
+  return process.env.WHISPER_PROMPT ?? `${WAKE_NAME}.`;
 }
 
 // Frases que o Whisper "inventa" a partir de legendas de video quando
@@ -108,120 +134,311 @@ export function cleanTranscript(text: string): string {
   return t.replace(/\s+/g, " ").trim();
 }
 
-export function validTranscript(text: string): boolean {
-  const t = normalize(text)
-    .replace(/[.,!?;:[\]()"'\-]/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
-
-  if (!t) return false;
-
-  if (["musica", "silencio", "ruido", "aplausos"].includes(t)) return false;
-
-  const words = t.split(/\s+/);
-
-  // Descarta repeticoes anormais.
-  if (words.length >= 4 && new Set(words).size === 1) {
-    return false;
-  }
-
-  return true;
+function plainWords(text: string): string[] {
+  return normalize(text)
+    .replace(/[^a-z0-9\s]/g, " ")
+    .split(/\s+/)
+    .filter(Boolean);
 }
 
-export async function transcribe(pcm: Buffer): Promise<string> {
-  if (!env.GROQ_API_KEY) {
-    throw new Error("GROQ_API_KEY missing");
+/** Por que o texto deve ser descartado, ou null se for valido. */
+export function rejectTranscript(text: string, prompt = sttPrompt()): string | null {
+  const words = plainWords(text);
+
+  if (!words.length) return "texto vazio (so pontuacao)";
+
+  const joined = words.join(" ");
+
+  if (["musica", "silencio", "ruido", "aplausos"].includes(joined)) {
+    return "marcacao de nao-fala";
   }
 
+  // Ruido costuma virar "E ai", "Obrigado.", "Tchau." etc.
+  if (["e ai", "obrigado", "obrigada", "tchau", "hum", "ah", "e"].includes(joined)) {
+    return "frase tipica de ruido";
+  }
+
+  if (words.length >= 4 && new Set(words).size === 1) {
+    return "repeticao anormal";
+  }
+
+  // Eco do prompt: o Whisper devolveu o proprio prompt.
+  const promptWords = new Set(plainWords(prompt));
+  if (
+    promptWords.size >= 2 &&
+    words.length >= 2 &&
+    words.every((w) => promptWords.has(w))
+  ) {
+    return "eco do prompt do Whisper";
+  }
+
+  return null;
+}
+
+/** Compatibilidade com testes antigos. */
+export function validTranscript(text: string): boolean {
+  return rejectTranscript(text) === null;
+}
+
+export type Confidence = "alta" | "media" | "baixa";
+
+export type SegmentInfo = {
+  text: string;
+  noSpeech: number;
+  logprob: number;
+  compression: number;
+  accepted: boolean;
+  reason?: string;
+};
+
+export type Transcription = {
+  /** Texto final aceito ("" se descartado). */
+  text: string;
+  /** Texto bruto do Whisper. */
+  raw: string;
+  segments: SegmentInfo[];
+  confidence: Confidence;
+  /** Pior avg_logprob entre os trechos aceitos. */
+  minLogprob: number;
+  /** Maior no_speech_prob entre os trechos aceitos. */
+  maxNoSpeech: number;
+  /** Motivo do descarte, se houver. */
+  rejected?: string;
+  prep?: Partial<SttPrep>;
+  /** WAV exatamente como enviado ao Whisper. */
+  audio?: Buffer;
+  ms: number;
+  /** Modelo usado. */
+  model?: string;
+  /** Veio da segunda tentativa (modelo alternativo). */
+  fallback?: boolean;
+};
+
+function judgeSegment(s: WhisperSegment): SegmentInfo {
+  const info: SegmentInfo = {
+    text: (s.text ?? "").trim(),
+    noSpeech: s.no_speech_prob ?? 0,
+    logprob: s.avg_logprob ?? 0,
+    compression: s.compression_ratio ?? 0,
+    accepted: true,
+  };
+
+  if (info.noSpeech > 0.6 && info.logprob < -0.8) {
+    info.accepted = false;
+    info.reason = "Whisper acha que nao ha fala";
+  } else if (info.logprob < -1.2) {
+    info.accepted = false;
+    info.reason = "confianca muito baixa";
+  } else if (info.compression > 2.4) {
+    info.accepted = false;
+    info.reason = "texto repetitivo";
+  }
+
+  return info;
+}
+
+export function confidenceOf(minLogprob: number, maxNoSpeech: number): Confidence {
+  if (minLogprob >= -0.6 && maxNoSpeech <= 0.4) return "alta";
+  if (minLogprob >= -0.9 && maxNoSpeech <= 0.6) return "media";
+  return "baixa";
+}
+
+export async function transcribe(
+  pcm: Buffer,
+  log: Logger = baseLog,
+  model = env.GROQ_STT_MODEL,
+): Promise<Transcription> {
+  if (!env.GROQ_API_KEY) {
+    throw new Error("GROQ_API_KEY ausente: configure no .env para usar audio");
+  }
+
+  const started = performance.now();
+  const empty = (rejected: string, extra: Partial<Transcription> = {}): Transcription => ({
+    text: "",
+    raw: "",
+    segments: [],
+    confidence: "baixa",
+    minLogprob: -99,
+    maxNoSpeech: 1,
+    rejected,
+    ms: Math.round(performance.now() - started),
+    model,
+    ...extra,
+  });
+
   if (pcm.length < 8000) {
-    return "";
+    return empty("audio curto demais (< 250 ms)");
   }
 
   // Ganho automatico + limitador: o INMP441 costuma chegar baixo.
-  const audio = wav(prepareForStt(pcm));
+  const prep: Partial<SttPrep> = {};
+  const audio = wav(prepareForStt(pcm, prep));
 
-  // Ative somente durante a depuracao. Grava exatamente o que o
-  // Whisper recebe.
-  if (process.env.DEBUG_AUDIO === "true") {
-    await writeFile("debug-audio.wav", audio);
+  log.debug("Enviando ao Whisper", {
+    modelo: model,
+    duracaoMs: Math.round((pcm.length / 32000) * 1000),
+    ganho: prep.gain,
+    nivelFala: Math.round(prep.speechLevel ?? 0),
+    pico: prep.peak,
+    prompt: sttPrompt(),
+  });
+
+  const prompt = sttPrompt();
+
+  const data = (await request(
+    "audio/transcriptions",
+    () => {
+      const form = new FormData();
+      form.append("file", new Blob([new Uint8Array(audio)], { type: "audio/wav" }), "speech.wav");
+      form.append("model", model);
+      form.append("language", "pt");
+      form.append("temperature", "0");
+      form.append("response_format", "verbose_json");
+      if (prompt) form.append("prompt", prompt);
+      return form;
+    },
+    undefined,
+    log,
+  )) as WhisperResponse;
+
+  const raw = (data.text ?? "").trim();
+  const segments = (data.segments ?? []).map(judgeSegment);
+  const ms = Math.round(performance.now() - started);
+
+  for (const s of segments) {
+    log.debug(s.accepted ? "Trecho aceito" : "Trecho descartado", {
+      texto: s.text,
+      semFala: s.noSpeech,
+      logprob: s.logprob,
+      compressao: s.compression,
+      motivo: s.reason,
+    });
   }
 
-  const form = new FormData();
+  const accepted = segments.filter((s) => s.accepted);
+  const base = { raw, segments, prep, audio, ms, model };
 
-  form.append(
-    "file",
-    new Blob([new Uint8Array(audio)], { type: "audio/wav" }),
-    "speech.wav",
-  );
-
-  form.append("model", env.GROQ_STT_MODEL);
-  form.append("language", "pt");
-  form.append("temperature", "0");
-  form.append("response_format", "verbose_json");
-
-  // Somente vocabulario. Frases completas no prompt fazem o Whisper
-  // repetir o prompt quando o audio esta ruim.
-  form.append(
-    "prompt",
-    `${WAKE_NAME}. Português do Brasil. Netflix, YouTube, Fire Stick.`,
-  );
-
-  const data = (await request("audio/transcriptions", form)) as WhisperResponse;
-
-  let text = "";
-
-  if (Array.isArray(data.segments) && data.segments.length > 0) {
-    const segments = data.segments.filter(validSegment);
-
-    text = segments
-      .map((segment) => segment.text ?? "")
-      .join(" ")
-      .trim();
-
-    if (!segments.length) {
-      console.log("[WHISPER] Baixa confianca. Ignorado.");
-
-      return "";
-    }
-  } else {
-    text = typeof data.text === "string" ? data.text.trim() : "";
+  if (segments.length && !accepted.length) {
+    return empty(`todos os trechos descartados (${segments[0].reason})`, base);
   }
 
-  text = cleanTranscript(text).slice(0, 2000);
+  const text = cleanTranscript(
+    segments.length ? accepted.map((s) => s.text).join(" ") : raw,
+  ).slice(0, 2000);
 
-  if (!validTranscript(text)) {
-    console.log("[WHISPER] Audio descartado");
-    return "";
-  }
+  const reason = rejectTranscript(text, prompt);
+  if (reason) return empty(reason, base);
 
-  console.log("[WHISPER]", JSON.stringify(text));
+  const minLogprob = accepted.length ? Math.min(...accepted.map((s) => s.logprob)) : 0;
+  const maxNoSpeech = accepted.length ? Math.max(...accepted.map((s) => s.noSpeech)) : 0;
 
-  return text;
+  return {
+    text,
+    raw,
+    segments,
+    confidence: confidenceOf(minLogprob, maxNoSpeech),
+    minLogprob,
+    maxNoSpeech,
+    prep,
+    audio,
+    ms,
+    model,
+  };
 }
 
-export async function react(text: string): Promise<Reaction> {
-  text = text.trim();
+/**
+ * Modelo da segunda tentativa. Testes (tests/audio + audio muito abafado):
+ * o large-v3 ouvia "E vou"/"E ai" onde foi dito "Ivone" e o turbo acertava;
+ * com ruido puro o turbo NAO inventou "Ivone". Vazio desliga.
+ */
+export function fallbackModel(): string {
+  return (
+    process.env.STT_FALLBACK_MODEL ??
+    (env.GROQ_STT_MODEL === "whisper-large-v3-turbo" ? "" : "whisper-large-v3-turbo")
+  );
+}
 
-  // A chamada pelo nome e obrigatoria.
-  if (!text || !named(text)) {
-    return { ...idleReaction };
+let lastFallbackAt = 0;
+
+/**
+ * Transcreve e, se uma fala curta e clara nao tiver o nome, tenta de novo
+ * com outro modelo procurando SO o nome. O resultado da segunda tentativa
+ * sai com confianca "baixa": acorda o robo ou pede para repetir, mas nunca
+ * executa uma acao direto.
+ */
+export async function transcribeWithFallback(
+  pcm: Buffer,
+  opts: { vad?: VadSegment; awake: boolean; log?: Logger; cooldownMs?: number },
+): Promise<{ result: Transcription; first: Transcription; second?: Transcription }> {
+  const log = opts.log ?? baseLog;
+  const first = await transcribe(pcm, log);
+  const model = fallbackModel();
+
+  const durationMs = opts.vad?.durationMs ?? (pcm.length / 32000) * 1000;
+  const clear = opts.vad
+    ? opts.vad.speechMs >= 250 && opts.vad.avgSpeechLevel >= opts.vad.noise * 3
+    : true;
+
+  const tryAgain =
+    !!model &&
+    model !== first.model &&
+    !opts.awake &&
+    clear &&
+    // So quando a primeira tentativa foi duvidosa: texto claro e confiavel
+    // sem o nome ("A Ivonette chegou") nao deve virar "A Ivone chegou".
+    (!!first.rejected || first.confidence !== "alta") &&
+    durationMs <= 3000 &&
+    !findWakeWord(first.text) &&
+    Date.now() - lastFallbackAt >= (opts.cooldownMs ?? 1500);
+
+  if (!tryAgain) return { result: first, first };
+
+  lastFallbackAt = Date.now();
+  log.info("Nome nao encontrado; segunda tentativa com outro modelo", {
+    primeiro: first.raw || "(vazio)",
+    modelo: model,
+  });
+
+  try {
+    const second = await transcribe(pcm, log.child("2a"), model);
+
+    const wake = second.rejected ? null : findWakeWord(second.text);
+
+    // Nome no meio da frase e conversa sobre alguem, nao chamado.
+    if (wake && wake.position !== "meio") {
+      log.info("Segunda tentativa encontrou o nome", { texto: second.text });
+      return { result: { ...second, confidence: "baixa", fallback: true }, first, second };
+    }
+
+    log.debug("Segunda tentativa tambem sem o nome", {
+      texto: second.raw || "(vazio)",
+      motivo: second.rejected,
+    });
+    return { result: first, first, second };
+  } catch (error) {
+    log.warn("Segunda tentativa falhou", { erro: error });
+    return { result: first, first };
   }
+}
 
-  const fallback = localReaction(text);
+// ---------------------------------------------------------------------------
+// Emocao (LLM)
+// ---------------------------------------------------------------------------
 
-  const action = resolveAction(text);
+export type ReactionResult = { reaction: Reaction; source: "ia" | "regras" | "regras (falha da ia)" };
 
-  // Comandos conhecidos nao precisam da IA.
-  if (action !== "NONE") {
-    return {
-      emotion: "HAPPY",
-      action,
-      reply: "Comando reconhecido!",
-    };
-  }
+/**
+ * Escolhe a expressao para um comando ja sem o nome. A IA nunca
+ * executa acoes: comandos da Fire TV sao resolvidos por regras no servidor.
+ */
+export async function react(command: string, log: Logger = baseLog): Promise<ReactionResult> {
+  const text = `${WAKE_NAME}, ${command.trim()}`;
+  const fallback = { ...localReaction(text), action: "NONE" as const };
+
+  if (!command.trim()) return { reaction: { ...idleReaction }, source: "regras" };
 
   if (!env.GROQ_API_KEY) {
-    return fallback;
+    return { reaction: fallback, source: "regras" };
   }
 
   const prompt = `
@@ -277,62 +494,65 @@ Exemplos:
 O campo reply deve ter ate 240 caracteres.
 `;
 
+  const isGptOss = env.GROQ_CHAT_MODEL.startsWith("openai/gpt-oss");
+  const started = performance.now();
+
   try {
     const data = await request(
       "chat/completions",
-
-      JSON.stringify({
-        model: env.GROQ_CHAT_MODEL,
-        temperature: 0.1,
-
-        response_format: {
-          type: "json_object",
-        },
-
-        messages: [
-          {
-            role: "system",
-            content: prompt,
-          },
-          {
-            role: "user",
-            content: text,
-          },
-        ],
-      }),
-
+      () =>
+        JSON.stringify({
+          model: env.GROQ_CHAT_MODEL,
+          temperature: 0.1,
+          response_format: { type: "json_object" },
+          // gpt-oss raciocina antes de responder; "low" reduz a latencia.
+          ...(isGptOss ? { reasoning_effort: "low", include_reasoning: false } : {}),
+          messages: [
+            { role: "system", content: prompt },
+            { role: "user", content: text },
+          ],
+        }),
       "application/json",
+      log,
     );
 
     const content = data.choices?.[0]?.message?.content;
+    const ms = Math.round(performance.now() - started);
+
+    log.debug("Resposta da IA", { ms, conteudo: content });
 
     if (typeof content !== "string") {
-      return fallback;
+      log.warn("IA sem conteudo, usando regras locais", { ms });
+      return { reaction: fallback, source: "regras (falha da ia)" };
     }
 
-    const parsed = reactionSchema.safeParse(JSON.parse(content));
+    let json: unknown;
+    try {
+      json = JSON.parse(content);
+    } catch {
+      log.warn("IA devolveu JSON quebrado, usando regras locais", { conteudo: content });
+      return { reaction: fallback, source: "regras (falha da ia)" };
+    }
+
+    const parsed = reactionSchema.safeParse(json);
 
     if (!parsed.success) {
-      console.warn("[IA] JSON invalido");
-      return fallback;
+      log.warn("IA devolveu JSON fora do formato, usando regras locais", {
+        conteudo: content,
+        erro: parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; "),
+      });
+      return { reaction: fallback, source: "regras (falha da ia)" };
     }
 
-    const result: Reaction = {
-      ...parsed.data,
-      action: "NONE",
-    };
+    const reaction: Reaction = { ...parsed.data, action: "NONE" };
 
-    if (["ERROR", "LISTENING", "THINKING"].includes(result.emotion)) {
-      return { ...idleReaction };
+    if (["ERROR", "LISTENING", "THINKING"].includes(reaction.emotion)) {
+      return { reaction: { ...idleReaction }, source: "ia" };
     }
 
-    console.log("[IA]", result);
-
-    return result;
+    return { reaction, source: "ia" };
   } catch (error) {
-    console.error("[IA]", error);
-
-    // Se a Groq falhar, utiliza regras locais.
-    return fallback;
+    log.error("Falha ao chamar a IA, usando regras locais", { erro: error });
+    return { reaction: fallback, source: "regras (falha da ia)" };
   }
 }

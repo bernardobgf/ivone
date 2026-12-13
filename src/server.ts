@@ -7,9 +7,14 @@ import { z } from "zod";
 
 import { env } from "./config.js";
 import { Vad, FRAME } from "./audio.js";
-import { react, transcribe } from "./ai.js";
-import { named, removeWakeWord, WAKE_NAME } from "./personality.js";
+import { react, transcribeWithFallback, sttPrompt, fallbackModel, type Transcription } from "./ai.js";
+import { WAKE_NAME } from "./personality.js";
+import { decide, type Decision } from "./decide.js";
 import { execute } from "./firestick.js";
+import { logger, enabled } from "./log.js";
+import { debugEnabled, saveUtterance } from "./debug.js";
+import { MicHealth, IssueTracker, type MicIssue, type FirmwareStatus } from "./mic-health.js";
+import type { VadSegment } from "./audio.js";
 
 const app = express();
 
@@ -24,45 +29,60 @@ const wss = new WebSocketServer({
 
 let robot: WebSocket | undefined;
 
+// Estado do microfone para o /health.
+let micState: { status: string; issues: MicIssue[]; firmware?: unknown; at?: string } = {
+  status: "desconectado",
+  issues: [],
+};
+
 const WAKE_TIMEOUT = 8000;
 const REACTION_DURATION = 3500;
+const METER_INTERVAL = 5000;
 
 // Ativar somente apos configurar o Fire Stick.
 const FIRE_TV_ENABLED = process.env.FIRE_TV_ENABLED === "true";
 
+const log = logger("SERVIDOR");
+
 app.get("/health", (_req, res) => {
   res.json({
     status: "online",
-
     robotConnected: robot?.readyState === WebSocket.OPEN,
-
     aiConfigured: !!env.GROQ_API_KEY,
-
     wakeWord: WAKE_NAME,
-
     fireTvEnabled: FIRE_TV_ENABLED,
+    debugAudio: debugEnabled(),
+    microphone: micState,
   });
 });
 
 server.on("upgrade", (req, socket, head) => {
   const supplied = Buffer.from(req.headers.authorization ?? "");
-
   const expected = Buffer.from("Bearer " + env.ROBOT_TOKEN);
+  const from = req.socket.remoteAddress;
 
-  if (
-    req.url !== "/robot" ||
-    supplied.length !== expected.length ||
-    !timingSafeEqual(supplied, expected) ||
-    robot
-  ) {
+  const reject = (reason: string) => {
+    log.warn("Conexao recusada", { motivo: reason, de: from, url: req.url });
     socket.end("HTTP/1.1 403 Forbidden\r\n" + "Connection: close\r\n\r\n");
+  };
 
-    return;
+  if (req.url !== "/robot") return reject("caminho diferente de /robot");
+
+  if (supplied.length !== expected.length || !timingSafeEqual(supplied, expected)) {
+    return reject("token invalido ou ausente");
+  }
+
+  // O robo reconectou antes de o servidor perceber que a conexao antiga
+  // caiu: substitui a antiga em vez de recusar a nova por ate 30 s.
+  if (robot) {
+    log.warn("Nova conexao autenticada: encerrando a anterior", { de: from });
+    robot.terminate();
+    robot = undefined;
   }
 
   wss.handleUpgrade(req, socket, head, (ws) => {
     robot = ws;
-    wss.emit("connection", ws);
+    wss.emit("connection", ws, req);
   });
 });
 
@@ -76,10 +96,47 @@ const event = z.discriminatedUnion("type", [
     type: z.literal("text"),
     text: z.string().trim().min(1).max(2000),
   }),
+
+  // Diagnostico enviado pelo firmware (opcional).
+  z.object({ type: z.literal("status") }).passthrough(),
+  z.object({ type: z.literal("hello") }).passthrough(),
 ]);
 
-wss.on("connection", (ws) => {
-  console.log("[WS] KYSONA conectado");
+const firmwareStatus = z
+  .object({
+    fps: z.number(),
+    rms: z.number(),
+    peak: z.number(),
+    clipped: z.number(),
+    rawZero: z.number(),
+    rawStuck: z.number(),
+    rawDc: z.number(),
+    i2sErrors: z.number(),
+    loopMaxMs: z.number(),
+    sendFail: z.number(),
+    rssi: z.number(),
+    heap: z.number(),
+    uptime: z.number(),
+    reset: z.string(),
+    micReady: z.boolean(),
+    firmware: z.string(),
+    micShift: z.number(),
+  })
+  .partial();
+
+let utteranceCounter = 0;
+
+wss.on("connection", (ws, req: { socket?: { remoteAddress?: string } } = {}) => {
+  const wsLog = logger("WS");
+
+  wsLog.info(`${WAKE_NAME} conectado`, {
+    de: req.socket?.remoteAddress,
+    ia: env.GROQ_API_KEY ? "groq" : "sem chave (so regras locais)",
+    stt: env.GROQ_STT_MODEL,
+    chat: env.GROQ_CHAT_MODEL,
+    fireTv: FIRE_TV_ENABLED ? "ativada" : "desativada",
+    debugAudio: debugEnabled(),
+  });
 
   let busy = false;
   let alive = true;
@@ -90,8 +147,19 @@ wss.on("connection", (ws) => {
   let budget = 0;
   let windowStart = Date.now();
 
-  let faceTimer: ReturnType<typeof setTimeout> | undefined;
+  // Diagnostico fisico do microfone.
+  const mic = new MicHealth();
+  const micIssues = new IssueTracker();
+  const micLog = logger("MIC");
+  micState = { status: "aguardando audio", issues: [] };
 
+  // Estatisticas de recepcao para o log periodico.
+  let framesInWindow = 0;
+  let invalidFrames = 0;
+  let lastFrameAt = 0;
+  let connectedAt = Date.now();
+
+  let faceTimer: ReturnType<typeof setTimeout> | undefined;
   let wakeTimer: ReturnType<typeof setTimeout> | undefined;
 
   const send = (data: object) => {
@@ -103,11 +171,8 @@ wss.on("connection", (ws) => {
   const face = (emotion: string, durationMs = 0) => {
     clearTimeout(faceTimer);
 
-    send({
-      type: "face",
-      emotion,
-      durationMs,
-    });
+    send({ type: "face", emotion, durationMs });
+    wsLog.debug("Expressao", { emocao: emotion, duracaoMs: durationMs || undefined });
 
     if (durationMs > 0) {
       faceTimer = setTimeout(() => face("IDLE"), durationMs);
@@ -123,40 +188,58 @@ wss.on("connection", (ws) => {
     clearTimeout(wakeTimer);
   }
 
-  function wake(): void {
+  function wake(reason: string): void {
     clearTimeout(wakeTimer);
 
     awakeUntil = Date.now() + WAKE_TIMEOUT;
 
-    console.log("[WAKE] Kysona ativado");
+    logger("ESCUTA").info(`Ouvindo por ${WAKE_TIMEOUT / 1000} s (pode falar sem o nome)`, {
+      motivo: reason,
+    });
 
     face("LISTENING");
 
     wakeTimer = setTimeout(() => {
       sleep();
-
-      console.log("[WAKE] Tempo encerrado");
-
-      if (!busy) {
-        face("IDLE");
-      }
+      logger("ESCUTA").info("Tempo de escuta encerrado");
+      if (!busy) face("IDLE");
     }, WAKE_TIMEOUT);
   }
+
+  // -------------------------------------------------------------------------
+  // Fila de frases
+  // -------------------------------------------------------------------------
 
   // Frases capturadas enquanto outra esta sendo processada entram na
   // fila (antes eram descartadas, perdendo o comando dito logo apos o
   // nome). Limite pequeno para nao responder a coisas antigas.
-  type Utterance = { input: string | Buffer; awake: boolean; at: number };
+  type Utterance = {
+    id: number;
+    input: string | Buffer;
+    awake: boolean;
+    at: number;
+    vad?: VadSegment;
+  };
+
   const queue: Utterance[] = [];
   const MAX_QUEUE = 3;
   const MAX_AGE = 15000;
 
-  function enqueue(input: string | Buffer, awake = false) {
-    queue.push({ input, awake, at: Date.now() });
+  function enqueue(input: string | Buffer, awake = false, vad?: VadSegment): number {
+    const id = ++utteranceCounter;
+    queue.push({ id, input, awake, at: Date.now(), vad });
 
-    while (queue.length > MAX_QUEUE) queue.shift();
+    while (queue.length > MAX_QUEUE) {
+      const dropped = queue.shift()!;
+      logger(`#${dropped.id} FILA`).warn("Fila cheia: frase antiga descartada");
+    }
+
+    if (busy) {
+      logger(`#${id} FILA`).info("Aguardando a frase anterior", { naFila: queue.length });
+    }
 
     void drain();
+    return id;
   }
 
   async function drain() {
@@ -167,132 +250,235 @@ wss.on("connection", (ws) => {
     try {
       while (queue.length && ws.readyState === WebSocket.OPEN) {
         const item = queue.shift()!;
+        const age = Date.now() - item.at;
 
-        if (Date.now() - item.at > MAX_AGE) continue;
+        if (age > MAX_AGE) {
+          logger(`#${item.id} FILA`).warn("Frase antiga demais, descartada", { idadeMs: age });
+          continue;
+        }
 
-        await processSpeech(item.input, item.awake);
+        await processSpeech(item);
       }
     } finally {
       busy = false;
     }
   }
 
-  async function processSpeech(
-    input: string | Buffer,
-    activatedAtCapture = false,
-  ) {
-    const wasAwake = activatedAtCapture || isAwake();
+  // -------------------------------------------------------------------------
+  // Processamento de uma frase
+  // -------------------------------------------------------------------------
 
+  async function processSpeech(item: Utterance) {
+    const ulog = logger(`#${item.id}`);
+    const started = performance.now();
+    const wasAwake = item.awake || isAwake();
+    const isText = typeof item.input === "string";
+
+    const meta: Record<string, unknown> = {
+      id: item.id,
+      quando: new Date().toISOString(),
+      origem: isText ? "texto" : "microfone",
+      vad: item.vad,
+      ouvindoAntes: wasAwake,
+      promptWhisper: isText ? undefined : sttPrompt(),
+      modeloStt: isText ? undefined : env.GROQ_STT_MODEL,
+    };
+
+    let transcription: Transcription | undefined;
+    let decision: Decision | undefined;
     let authorized = false;
 
     try {
-      // Nao altera a expressao durante
-      // a verificacao inicial do audio.
+      // 1. Texto ------------------------------------------------------------
+      if (typeof item.input === "string") {
+        transcription = {
+          text: item.input,
+          raw: item.input,
+          segments: [],
+          confidence: "alta",
+          minLogprob: 0,
+          maxNoSpeech: 0,
+          ms: 0,
+        };
+        ulog.child("TEXTO").info("Recebido", { texto: item.input });
+      } else {
+        const stt = ulog.child("STT");
+        const { result, second } = await transcribeWithFallback(item.input, {
+          vad: item.vad,
+          awake: wasAwake,
+          log: stt,
+        });
+        transcription = result;
+        if (second) meta.segundaTentativa = { ...second, audio: undefined };
 
-      const transcriptionStart = performance.now();
+        const t = transcription!;
 
-      const text = typeof input === "string" ? input : await transcribe(input);
-
-      console.log(
-        `[PERFORMANCE] Whisper: ${(
-          performance.now() - transcriptionStart
-        ).toFixed(0)} ms`,
-      );
-
-      if (ws.readyState !== WebSocket.OPEN) {
-        return;
-      }
-
-      if (!text) {
-        if (!isAwake()) {
-          face("IDLE");
+        if (t.rejected) {
+          stt.info("Descartado", {
+            motivo: t.rejected,
+            bruto: t.raw || undefined,
+            ms: t.ms,
+            ganho: t.prep?.gain,
+          });
+        } else {
+          stt.info("Transcrito", {
+            texto: t.text,
+            modelo: t.model,
+            tentativa: t.fallback ? "segunda (so o nome vale)" : undefined,
+            conf: t.confidence,
+            logprob: t.minLogprob,
+            semFala: t.maxNoSpeech,
+            ms: t.ms,
+            ganho: t.prep?.gain,
+          });
         }
-
-        return;
       }
 
-      const hasWakeWord = named(text);
+      meta.transcricao = { ...transcription, audio: undefined };
 
-      if (!hasWakeWord && !wasAwake) {
-        console.log("[WAKE] Ignorado: nome nao detectado");
+      if (ws.readyState !== WebSocket.OPEN) return;
 
-        return;
+      // 2. Decisao ----------------------------------------------------------
+      decision = decide({
+        text: transcription.text,
+        confidence: transcription.confidence,
+        awake: wasAwake,
+        rejected: transcription.rejected,
+      });
+
+      meta.decisao = decision;
+
+      const dlog = ulog.child("DECISAO");
+      const heard = "wake" in decision && decision.wake ? decision.wake : undefined;
+      const nome = heard ? `${heard.method} "${heard.heard}" (${heard.position})` : undefined;
+
+      switch (decision.kind) {
+        case "ignorar":
+          dlog.info("Ignorado", { motivo: decision.reason, nome });
+          if (!isAwake()) face("IDLE");
+          return;
+
+        case "acordar":
+          dlog.info("So o nome", { nome });
+          authorized = true;
+          wake(`nome ${nome}`);
+          return;
+
+        case "repetir":
+          authorized = true;
+          dlog.info("Nao entendi com seguranca, pedindo para repetir", {
+            motivo: decision.reason,
+            comando: decision.command,
+            nome,
+          });
+          send({
+            type: "reaction",
+            emotion: "CURIOUS",
+            action: "NONE",
+            reply: "Não entendi direito. Pode repetir?",
+          });
+          // Fica ouvindo: a pessoa pode repetir sem dizer o nome.
+          wake("pedido para repetir");
+          face("CURIOUS", 1500);
+          setTimeout(() => {
+            if (isAwake() && !busy) face("LISTENING");
+          }, 1600);
+          return;
+
+        case "acao":
+        case "conversa":
+          authorized = true;
+          dlog.info(decision.kind === "acao" ? "Comando" : "Conversa", {
+            comando: decision.command,
+            acao: decision.kind === "acao" ? decision.action : undefined,
+            regra: decision.kind === "acao" ? decision.rule : undefined,
+            nome: nome ?? "(ja estava ouvindo)",
+          });
+          break;
       }
-
-      authorized = true;
-
-      const command = hasWakeWord ? removeWakeWord(text) : text.trim();
-
-      // Usuario falou somente "Kysona".
-      if (hasWakeWord && !command) {
-        wake();
-        return;
-      }
-
-      if (!command) return;
 
       // Cada ativacao aceita um comando.
       sleep();
 
-      console.log("[COMANDO]", command);
+      // 3. Acao na Fire TV ---------------------------------------------------
+      if (decision.kind === "acao") {
+        const tv = ulog.child("FIRE TV");
+        let reply = "Comando reconhecido!";
 
+        if (FIRE_TV_ENABLED) {
+          const t0 = performance.now();
+          try {
+            await execute(decision.action);
+            tv.info("Executado", { acao: decision.action, ms: Math.round(performance.now() - t0) });
+          } catch (error) {
+            tv.error("Falha ao executar", { acao: decision.action, erro: error });
+            reply = "Não consegui falar com a TV.";
+            meta.erroFireTv = error instanceof Error ? error.message : String(error);
+            send({ type: "reaction", emotion: "SAD", action: "NONE", reply });
+            face("SAD", REACTION_DURATION);
+            return;
+          }
+        } else {
+          tv.info("Reconhecido, mas FIRE_TV_ENABLED=false (nada executado)", {
+            acao: decision.action,
+          });
+          reply = "Comando reconhecido. Fire TV desativado.";
+        }
+
+        const reaction = { emotion: "HAPPY", action: decision.action, reply };
+        meta.reacao = reaction;
+        send({ type: "reaction", ...reaction });
+        face("HAPPY", REACTION_DURATION);
+        return;
+      }
+
+      // 4. Conversa: expressao pela IA ---------------------------------------
       face("THINKING");
 
-      const reactionStart = performance.now();
+      const { reaction, source } = await react(decision.command, ulog.child("IA"));
 
-      const result = await react(`${WAKE_NAME}, ${command}`);
+      meta.reacao = { ...reaction, fonte: source };
 
-      console.log(
-        `[PERFORMANCE] Interpretacao: ${(
-          performance.now() - reactionStart
-        ).toFixed(0)} ms`,
-      );
-
-      if (ws.readyState !== WebSocket.OPEN) {
-        return;
-      }
-
-      if (result.action !== "NONE") {
-        if (FIRE_TV_ENABLED) {
-          await execute(result.action);
-        } else {
-          console.log("[FIRE TV] Comando reconhecido:", result.action);
-
-          result.reply = "Comando reconhecido. Fire TV desativado.";
-        }
-      }
-
-      if (result.emotion === "IDLE") {
-        face("IDLE");
-        return;
-      }
-
-      send({
-        type: "reaction",
-        ...result,
+      ulog.child("IA").info("Reacao", {
+        emocao: reaction.emotion,
+        resposta: reaction.reply,
+        fonte: source,
       });
 
-      face(result.emotion, REACTION_DURATION);
-    } catch (error) {
-      console.error(
-        "[PROCESSAMENTO]",
-        error instanceof Error ? error.message : error,
-      );
+      if (ws.readyState !== WebSocket.OPEN) return;
 
-      // Falhas de audio nao geram
-      // expressoes aleatorias.
-
-      if (authorized || !isAwake()) {
+      if (reaction.emotion === "IDLE") {
         face("IDLE");
+        return;
       }
+
+      send({ type: "reaction", ...reaction });
+      face(reaction.emotion, REACTION_DURATION);
+    } catch (error) {
+      ulog.error("Falha no processamento", { etapa: decision ? "reacao" : "transcricao", erro: error });
+      meta.erro = error instanceof Error ? error.message : String(error);
+
+      // Falhas de audio nao geram expressoes aleatorias.
+      if (authorized || !isAwake()) face("IDLE");
     } finally {
-      if (!isAwake()) {
-        clearTimeout(wakeTimer);
-      }
+      const total = Math.round(performance.now() - started);
+      meta.tempoTotalMs = total;
+
+      ulog.debug("Concluido", { totalMs: total, sttMs: transcription?.ms || undefined });
+
+      if (!isAwake()) clearTimeout(wakeTimer);
+
+      if (!isText) await saveUtterance(item.id, transcription?.audio, meta);
     }
   }
 
+  // -------------------------------------------------------------------------
+  // VAD
+  // -------------------------------------------------------------------------
+
+  const vadLog = logger("VAD");
   let activatedAtCapture = false;
+  let calibrationLogged = false;
 
   const vad = new Vad(
     {
@@ -300,19 +486,120 @@ wss.on("connection", (ws) => {
       silenceMs: env.VAD_SILENCE_MS,
     },
 
-    () => {
+    (info) => {
       activatedAtCapture = isAwake();
-
-      // Nao exibe LISTENING aqui.
-      // Somente apos reconhecer o nome.
+      vadLog.info("Fala comecou", {
+        nivel: info.level,
+        limiar: info.start,
+        ruido: info.noise,
+        ouvindo: activatedAtCapture,
+      });
     },
 
-    (pcm) => {
-      enqueue(pcm, activatedAtCapture);
+    (pcm, info) => {
+      const id = enqueue(pcm, activatedAtCapture, info);
+      logger(`#${id} VAD`).info("Frase capturada", {
+        duracaoMs: info.durationMs,
+        falaMs: info.speechMs,
+        nivelMedio: info.avgSpeechLevel,
+        nivelMax: info.maxLevel,
+        ruido: info.noise,
+        fim: info.reason,
+      });
+
+      if (info.avgSpeechLevel < 800) {
+        vadLog.warn(
+          "Voz chegando baixa: aproxime-se do microfone ou aumente o ganho no firmware",
+          { nivelMedio: info.avgSpeechLevel, recomendado: ">= 1000" },
+        );
+      }
+      if (info.reason === "limite") {
+        vadLog.warn("Frase cortada no limite de duracao: ruido alto pode estar segurando o VAD", {
+          ruido: info.noise,
+          limiarFim: info.end,
+        });
+      }
 
       activatedAtCapture = false;
     },
+
+    (reason, info) => {
+      vadLog.debug("Som descartado", { motivo: reason, duracaoMs: info.durationMs, nivelMax: info.maxLevel });
+      activatedAtCapture = false;
+    },
   );
+
+  // Log periodico: o firmware esta mandando audio? Em que nivel?
+  const meterTimer = setInterval(() => {
+    const frames = framesInWindow;
+    framesInWindow = 0;
+
+    const m = vad.meter();
+    const sinceConnect = Date.now() - connectedAt;
+
+    if (!calibrationLogged && vad.isCalibrated) {
+      calibrationLogged = true;
+      vadLog.info("Ruido do ambiente calibrado", {
+        ruido: m.noise,
+        limiarInicio: m.start,
+        limiarFim: m.end,
+      });
+      if (m.noise > 800) {
+        vadLog.warn("Ruido muito alto: TV, ventilador ou microfone saturado?", { ruido: m.noise });
+      }
+    }
+
+    if (sinceConnect > METER_INTERVAL * 1.5) {
+      if (frames === 0) {
+        wsLog.warn("Nenhum audio recebido nos ultimos 5 s (firmware parou de enviar?)", {
+          ultimoFrameHaMs: lastFrameAt ? Date.now() - lastFrameAt : "nunca",
+        });
+      }
+      // Taxa fora de 50 frames/s e reportada pelo diagnostico do microfone (FRAMES).
+    }
+
+    // Problemas fisicos do microfone: loga so quando aparecem/somem.
+    const fps = sinceConnect > METER_INTERVAL * 1.5 ? Math.round(frames / (METER_INTERVAL / 1000)) : undefined;
+    const report = micIssues.update(mic.evaluate(fps));
+
+    for (const issue of [...report.added, ...report.reminded]) {
+      const fn = issue.severity === "falha" ? micLog.error : micLog.warn;
+      fn(`${issue.code}: ${issue.message}`, { ...issue.data, verificar: issue.fix });
+    }
+    for (const issue of report.resolved) {
+      micLog.info(`${issue.code} resolvido`, { problema: issue.message });
+    }
+
+    micState = {
+      status: micIssues.status(),
+      issues: micIssues.current(),
+      at: new Date().toISOString(),
+    };
+
+    if (invalidFrames) {
+      wsLog.warn("Frames de audio com tamanho errado descartados", {
+        quantidade: invalidFrames,
+        esperado: `${FRAME} bytes`,
+      });
+      invalidFrames = 0;
+    }
+
+    if (enabled("debug") && frames) {
+      vadLog.debug("Nivel do microfone", {
+        ruido: m.noise,
+        medio: m.avgLevel,
+        max: m.maxLevel,
+        limiarInicio: m.start,
+        limiarFim: m.end,
+        falando: m.speaking,
+        fps: Math.round(frames / (METER_INTERVAL / 1000)),
+      });
+    }
+  }, METER_INTERVAL);
+
+  // -------------------------------------------------------------------------
+  // WebSocket
+  // -------------------------------------------------------------------------
 
   ws.on("pong", () => {
     alive = true;
@@ -320,6 +607,7 @@ wss.on("connection", (ws) => {
 
   const heartbeat = setInterval(() => {
     if (!alive) {
+      wsLog.warn("Robo nao respondeu ao ping: encerrando conexao");
       ws.terminate();
       return;
     }
@@ -337,6 +625,7 @@ wss.on("connection", (ws) => {
     }
 
     if (++budget > 100) {
+      wsLog.warn("Mais de 100 mensagens/s: conexao encerrada (rate limit)");
       ws.close(1008, "Rate limit");
       return;
     }
@@ -346,8 +635,13 @@ wss.on("connection", (ws) => {
         const b = Buffer.from(data as Buffer);
 
         if (b.length !== FRAME) {
-          throw new Error("Invalid audio frame");
+          invalidFrames++;
+          return;
         }
+
+        framesInWindow++;
+        lastFrameAt = now;
+        mic.push(b);
 
         // Sempre escuta, mesmo processando: o robo nao tem voz
         // (sem TTS), entao nao ha risco de ouvir a si mesmo.
@@ -358,38 +652,67 @@ wss.on("connection", (ws) => {
 
       const e = event.parse(JSON.parse(data.toString()));
 
+      if (e.type === "status" || e.type === "hello") {
+        const st = firmwareStatus.parse(e) as FirmwareStatus & { firmware?: string; micShift?: number };
+
+        if (e.type === "hello") {
+          mic.firmwareHello(st);
+          micLog.info("Firmware conectado", {
+            versao: st.firmware,
+            ultimoReinicio: st.reset,
+            micIniciado: st.micReady,
+            micShift: st.micShift,
+            wifi: st.rssi !== undefined ? `${st.rssi} dBm` : undefined,
+          });
+        } else {
+          mic.firmwareStatus(st);
+          micLog.debug("Status do firmware", { ...st });
+        }
+        return;
+      }
+
       if (e.type === "touch") {
+        wsLog.debug("Toque", { pressionado: e.pressed });
         if (e.pressed && !busy && !isAwake()) {
           face("HAPPY", 1800);
         }
-
         return;
       }
 
       if (now - lastText >= 1000) {
         lastText = now;
-
-        enqueue(e.text);
+        enqueue(e.text, isAwake());
+      } else {
+        wsLog.warn("Texto ignorado: mais de 1 por segundo");
       }
     } catch (error) {
-      console.warn("[WS] Mensagem invalida", error);
+      wsLog.warn("Mensagem invalida", {
+        erro: error instanceof Error ? error.message.slice(0, 200) : String(error),
+        conteudo: binary ? undefined : data.toString().slice(0, 120),
+      });
     }
   });
 
   ws.on("error", (error) => {
-    console.error("[WS]", error.message);
+    wsLog.error("Erro na conexao", { erro: error });
     ws.terminate();
   });
 
   ws.on("close", (code, reason) => {
-    console.log("[WS] KYSONA desconectado", code, reason.toString());
+    wsLog.info(`${WAKE_NAME} desconectado`, {
+      codigo: code,
+      motivo: reason.toString() || undefined,
+      conectadoS: Math.round((Date.now() - connectedAt) / 1000),
+    });
 
     clearInterval(heartbeat);
+    clearInterval(meterTimer);
     clearTimeout(faceTimer);
     clearTimeout(wakeTimer);
 
     vad.reset();
     queue.length = 0;
+    micState = { status: "desconectado", issues: [] };
 
     if (robot === ws) {
       robot = undefined;
@@ -400,7 +723,11 @@ wss.on("connection", (ws) => {
 });
 
 server.listen(env.PORT, env.HOST, () => {
-  console.log(`KYSONA online :${env.PORT}`);
-
-  console.log(`[WAKE] Aguardando a palavra ${WAKE_NAME}`);
+  log.info(`KYSONA online na porta ${env.PORT}`, {
+    nome: WAKE_NAME,
+    promptWhisper: sttPrompt(),
+    segundaTentativa: fallbackModel() || "desligada",
+    logs: process.env.LOG_LEVEL || (debugEnabled() ? "debug" : "info"),
+    gravacoes: debugEnabled() ? "debug/" : "desligadas",
+  });
 });

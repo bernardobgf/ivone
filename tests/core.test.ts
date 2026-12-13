@@ -1,14 +1,18 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { wav, Vad, FRAME, HighPass, rms, prepareForStt } from "../src/audio.js";
+import { readFileSync, readdirSync } from "node:fs";
+
+import { wav, Vad, FRAME, HighPass, rms, prepareForStt, readWav } from "../src/audio.js";
 import {
   localReaction,
   named,
+  findWakeWord,
   removeWakeWord,
   resolveAction,
 } from "../src/personality.js";
-import { cleanTranscript, validTranscript } from "../src/ai.js";
+import { cleanTranscript, validTranscript, rejectTranscript, confidenceOf } from "../src/ai.js";
+import { decide } from "../src/decide.js";
 
 // Gerador deterministico para ruido reproduzivel.
 function rng(seed = 1) {
@@ -123,31 +127,145 @@ test("STT preparation amplifies quiet speech without clipping", () => {
   assert.ok(peak < 32767);
 });
 
-test("wake word variants", () => {
+test("VAD calibration survives a click when the robot connects", () => {
+  const frames = [
+    ...repeat(8, () => noiseFrame(120)),
+    ...repeat(4, () => noiseFrame(15000)),
+    ...repeat(60, () => noiseFrame(120)),
+    ...repeat(50, () => voiceFrame(700)),
+    ...repeat(60, () => noiseFrame(120)),
+  ];
+  const { out } = run(frames);
+  assert.equal(out.length, 1);
+});
+
+// --- Corpus de audio (tests/audio/mic): VAD sem rede --------------------
+
+const MIC = "tests/audio/mic";
+
+test("VAD finds exactly one phrase in every recorded test phrase", () => {
+  const files = readdirSync(MIC).filter((f) => f.endsWith(".wav"));
+  assert.ok(files.length >= 40, "corpus de audio presente");
+
+  for (const f of files) {
+    const pcm = readWav(readFileSync(`${MIC}/${f}`));
+    const found: Buffer[] = [];
+    const v = new Vad(150, () => {}, (p) => found.push(p));
+    for (let i = 0; i + FRAME <= pcm.length; i += FRAME) v.push(pcm.subarray(i, i + FRAME));
+    for (let i = 0; i < 60; i++) v.push(Buffer.alloc(FRAME));
+
+    assert.equal(found.length, f.startsWith("neg-ruido") ? 0 : 1, f);
+  }
+});
+
+test("readWav accepts WAV files with extra header chunks", () => {
+  const dir = "tests/audio/clean";
+  const f = readdirSync(dir).find((x) => x.endsWith(".wav"))!;
+  const pcm = readWav(readFileSync(`${dir}/${f}`));
+  assert.ok(pcm.length > 16000);
+  assert.throws(() => readWav(Buffer.from("not a wav file at all....")));
+});
+
+// --- Nome -------------------------------------------------------------------
+
+test("wake word: spellings Whisper produced in tests/audio", () => {
   for (const t of [
     "Ivone, abre o Netflix",
-    "Ivone abre o Netflix",
+    "Ivone abriu Netflix.",
     "Yvonne, tudo bem?",
-    "Oi, Ivone!",
+    "Iwone coloca no YouTube.",
+    "Fivone, pausa o vídeo.",
+    "Vone, pausa o vídeo.",
+    "Oi, Vone. Tudo bem?",
+    "E aí, Vone? Quero ver Netflix.",
+    "E a Vone abre o Netflix.",
     "Ô Ivone, boa noite",
-    "E aí, Ivone, tudo bem?",
     "- Ivone.",
     "Abre o YouTube, Ivone.",
+    "Abre o Youtube, Fivone.",
+    "Abre o YouTube e voe.",
     "I vone, boa noite",
+    "Ivoni, sobe",
+    "Ivonne, volta",
   ]) {
     assert.ok(named(t), t);
   }
+});
 
-  for (const t of ["Ivonete, vem aqui", "abre o Netflix", "Eu vi o novo filme"]) {
+test("wake word: phrases that must NOT wake the robot", () => {
+  for (const t of [
+    "A Ivonette chegou em casa.",
+    "Ivonete, vem aqui",
+    "abre o Netflix",
+    "NETFLIX, Youtube, Fire Stick.",
+    "Hoje o dia está muito bonito.",
+    "E você, tudo bem?",
+    "E vou comprar pão",
+    "Clica no ícone do app",
+    "Eu quero que voe alto",
+    "O fone está sem bateria",
+    "Ivo, vem cá",
+  ]) {
     assert.ok(!named(t), t);
   }
 });
 
-test("wake word removal keeps accents", () => {
+test("wake word removal keeps accents and drops greetings", () => {
   assert.equal(removeWakeWord("Ivone, você está bonita"), "você está bonita");
   assert.equal(removeWakeWord("Oi Ivone"), "");
-  assert.equal(removeWakeWord("Abre o YouTube, Ivone."), "Abre o YouTube");
-  assert.equal(resolveAction("Abre o YouTube, Ivone."), "YOUTUBE");
+  assert.equal(removeWakeWord("E aí, Vone? Quero ver Netflix."), "Quero ver Netflix.");
+  assert.equal(removeWakeWord("Abre o YouTube, Ivone."), "Abre o YouTube.");
+  assert.equal(removeWakeWord("Netflix, Ivone, abre aí"), "Netflix, abre aí");
+  assert.equal(findWakeWord("Abre o YouTube e voe.")?.method, "aproximado");
+  assert.equal(findWakeWord("Ivone, sobe")?.method, "exato");
+});
+
+// --- Comandos ---------------------------------------------------------------
+
+test("commands: many ways of saying the same thing", () => {
+  const cases: [string, string][] = [
+    ["abre o Netflix", "NETFLIX"],
+    ["abriu Netflix", "NETFLIX"],
+    ["coloca no YouTube", "YOUTUBE"],
+    ["bota o youtube aí", "YOUTUBE"],
+    ["quero ver Netflix", "NETFLIX"],
+    ["vamos assistir Netflix", "NETFLIX"],
+    ["pode abrir o YouTube?", "YOUTUBE"],
+    ["YouTube", "YOUTUBE"],
+    ["o Netflix", "NETFLIX"],
+    ["pausa o vídeo", "PLAY_PAUSE"],
+    ["pausa", "PLAY_PAUSE"],
+    ["dá play", "PLAY_PAUSE"],
+    ["continua", "PLAY_PAUSE"],
+    ["para o filme", "PLAY_PAUSE"],
+    ["volta", "BACK"],
+    ["volte", "BACK"],
+    ["volta pro início", "HOME"],
+    ["vai pra tela inicial", "HOME"],
+    ["sobe", "UP"],
+    ["pra cima", "UP"],
+    ["desce", "DOWN"],
+    ["vai pra direita", "RIGHT"],
+    ["esquerda", "LEFT"],
+    ["ok", "OK"],
+    ["seleciona", "OK"],
+    ["confirma", "OK"],
+  ];
+  for (const [t, a] of cases) assert.equal(resolveAction(t), a, t);
+});
+
+test("commands: things that must NOT trigger an action", () => {
+  for (const t of [
+    "não abre o Netflix",
+    "você gosta de Netflix?",
+    "boa noite",
+    "você está bonita hoje",
+    "eu te amo",
+    "para com isso",
+    "tudo bem?",
+  ]) {
+    assert.equal(resolveAction(t), "NONE", t);
+  }
 });
 
 test("compliment and command guard", () => {
@@ -155,6 +273,8 @@ test("compliment and command guard", () => {
   assert.equal(localReaction("abre Netflix").action, "NONE");
   assert.equal(localReaction("Ivone abre Netflix").action, "NETFLIX");
 });
+
+// --- Transcricao ------------------------------------------------------------
 
 test("whisper hallucinations are removed", () => {
   assert.ok(!validTranscript(cleanTranscript("Legendas pela comunidade Amara.org")));
@@ -164,4 +284,147 @@ test("whisper hallucinations are removed", () => {
     "ivone, boa noite.",
   );
   assert.equal(cleanTranscript("Ivone, você é linda"), "Ivone, você é linda");
+});
+
+test("noise-like transcripts and prompt echo are rejected", () => {
+  // Ruido real virou estes textos nos testes.
+  assert.ok(rejectTranscript("E aí"));
+  assert.ok(rejectTranscript("."));
+  assert.ok(rejectTranscript("Obrigado."));
+  // O bug relatado: o Whisper devolveu o proprio prompt antigo.
+  const oldPrompt = "Ivone. Português do Brasil. Netflix, YouTube, Fire Stick.";
+  assert.equal(rejectTranscript("NETFLIX, Youtube, Fire Stick.", oldPrompt), "eco do prompt do Whisper");
+  // Com o prompt atual ("Ivone."), dizer so o nome continua valendo.
+  assert.equal(rejectTranscript("Ivone.", "Ivone."), null);
+  assert.equal(rejectTranscript("Ivone, boa noite.", "Ivone."), null);
+});
+
+test("confidence levels", () => {
+  assert.equal(confidenceOf(-0.3, 0.01), "alta");
+  assert.equal(confidenceOf(-0.7, 0.1), "media");
+  assert.equal(confidenceOf(-1.1, 0.1), "baixa");
+  assert.equal(confidenceOf(-0.3, 0.8), "baixa");
+});
+
+// --- Decisao ----------------------------------------------------------------
+
+test("decide: real actions need confidence", () => {
+  assert.equal(decide({ text: "Ivone, abre o Netflix", confidence: "alta", awake: false }).kind, "acao");
+  assert.equal(decide({ text: "Ivone, abre o Netflix", confidence: "media", awake: false }).kind, "acao");
+  assert.equal(decide({ text: "Ivone, abre o Netflix", confidence: "baixa", awake: false }).kind, "repetir");
+  // Nome aproximado + confianca media: pede para repetir.
+  assert.equal(decide({ text: "Abre o YouTube e voe.", confidence: "media", awake: false }).kind, "repetir");
+  assert.equal(decide({ text: "Abre o YouTube e voe.", confidence: "alta", awake: false }).kind, "acao");
+});
+
+test("decide: wake, listening window and ignored speech", () => {
+  assert.equal(decide({ text: "Ivone.", confidence: "alta", awake: false }).kind, "acordar");
+  assert.equal(decide({ text: "pausa", confidence: "alta", awake: false }).kind, "ignorar");
+  assert.equal(decide({ text: "pausa", confidence: "alta", awake: true }).kind, "acao");
+  // Ouvindo, mas o Whisper inseguro e sem nome: provavelmente a TV.
+  assert.equal(decide({ text: "pausa", confidence: "baixa", awake: true }).kind, "ignorar");
+  assert.equal(decide({ text: "", confidence: "baixa", awake: true, rejected: "x" }).kind, "ignorar");
+  assert.equal(decide({ text: "NETFLIX, Youtube, Fire Stick.", confidence: "alta", awake: false }).kind, "ignorar");
+  assert.equal(decide({ text: "Ivone, boa noite", confidence: "alta", awake: false }).kind, "conversa");
+  assert.equal(decide({ text: "Ivone, sua avó", confidence: "baixa", awake: false }).kind, "repetir");
+});
+
+// --- Diagnostico fisico do microfone ----------------------------------------
+
+import { MicHealth, IssueTracker } from "../src/mic-health.js";
+
+function healthOf(frames: Buffer[], fps?: number) {
+  const h = new MicHealth();
+  for (const f of frames) h.push(f);
+  return h.evaluate(fps).map((i) => i.code);
+}
+
+function constantFrame(v: number): Buffer {
+  const b = Buffer.alloc(FRAME);
+  for (let i = 0; i < FRAME; i += 2) b.writeInt16LE(v, i);
+  return b;
+}
+
+test("mic: no power / disconnected SD -> SEM_SINAL", () => {
+  assert.deepEqual(healthOf(repeat(100, () => Buffer.alloc(FRAME))), ["SEM_SINAL"]);
+});
+
+test("mic: stuck value (no clock) -> TRAVADO", () => {
+  assert.deepEqual(healthOf(repeat(100, () => constantFrame(-1))), ["TRAVADO"]);
+});
+
+test("mic: everything at the limit -> SATURADO falha", () => {
+  const codes = healthOf(repeat(100, () => {
+    const b = Buffer.alloc(FRAME);
+    for (let i = 0; i < FRAME; i += 2) b.writeInt16LE(rand() < 0.5 ? 32767 : -32768, i);
+    return b;
+  }));
+  assert.ok(codes.includes("SATURADO"), codes.join());
+});
+
+test("mic: almost no signal (weak power) -> MUDO", () => {
+  assert.ok(healthOf(repeat(100, () => noiseFrame(1.5))).includes("MUDO"));
+});
+
+test("mic: holes of exact zeros (bad contact) -> QUEDAS", () => {
+  const frames = repeat(100, () => noiseFrame(300));
+  for (let i = 0; i < 100; i += 10) frames[i].fill(0, 100, 300);
+  assert.ok(healthOf(frames).includes("QUEDAS"));
+});
+
+test("mic: repeated buffers -> REPETIDO", () => {
+  const f = noiseFrame(300);
+  const frames = repeat(100, () => noiseFrame(300));
+  for (let i = 0; i < 100; i += 3) frames[i] = f;
+  for (let i = 1; i < 100; i += 3) frames[i] = f;
+  assert.ok(healthOf(frames).includes("REPETIDO"));
+});
+
+test("mic: periodic electrical clicks -> INTERFERENCIA", () => {
+  const frames = repeat(300, () => noiseFrame(80));
+  // estalo de 5 ms a cada 60 ms (3 frames), como na gravacao real
+  for (let i = 0; i < 300; i += 3) {
+    for (let j = 0; j < 80; j++) frames[i].writeInt16LE(Math.round((rand() * 2 - 1) * 400), j * 2);
+  }
+  const h = new MicHealth();
+  for (const f of frames) h.push(f);
+  const p = h.periodicInterference();
+  assert.ok(p && p.periodMs % 60 === 0, JSON.stringify(p));
+});
+
+test("mic: normal background noise and speech -> no problems", () => {
+  assert.deepEqual(
+    healthOf([...repeat(150, () => noiseFrame(80)), ...repeat(50, () => voiceFrame(1500)), ...repeat(100, () => noiseFrame(80))], 50),
+    [],
+  );
+});
+
+test("mic: frame rate and firmware status problems", () => {
+  assert.ok(healthOf(repeat(50, () => noiseFrame(80)), 30).includes("FRAMES"));
+
+  const h = new MicHealth();
+  for (const f of repeat(50, () => noiseFrame(80))) h.push(f);
+  h.firmwareHello({ reset: "brownout" });
+  h.firmwareStatus({ rawZero: 1, rssi: -82, loopMaxMs: 150 });
+  const codes = h.evaluate(50).map((i) => i.code);
+  for (const c of ["BROWNOUT", "SEM_SINAL", "WIFI_FRACO", "LOOP_LENTO"]) assert.ok(codes.includes(c), c);
+});
+
+test("mic: real robot recording shows the 60 ms interference", () => {
+  const pcm = readWav(readFileSync("tests/audio/mic/real-gravacao-robo.wav"));
+  const h = new MicHealth();
+  for (let i = 0; i + FRAME <= pcm.length; i += FRAME) h.push(pcm.subarray(i, i + FRAME));
+  const p = h.periodicInterference();
+  assert.ok(p && p.periodMs % 60 === 0, JSON.stringify(p));
+});
+
+test("issue tracker logs only changes", () => {
+  const t = new IssueTracker(60000);
+  const issue = { code: "X", severity: "alerta" as const, message: "m", fix: "f" };
+  assert.equal(t.update([issue], 0).added.length, 1);
+  assert.equal(t.update([issue], 1000).added.length, 0);
+  assert.equal(t.update([issue], 61000).reminded.length, 1);
+  assert.equal(t.status(), "alerta");
+  assert.equal(t.update([], 62000).resolved.length, 1);
+  assert.equal(t.status(), "ok");
 });

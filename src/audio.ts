@@ -105,6 +105,15 @@ function clamp16(v: number): number {
   return Math.max(-32768, Math.min(INT16_MAX, Math.round(v)));
 }
 
+export type SttPrep = {
+  /** Ganho aplicado (x). */
+  gain: number;
+  /** Nivel RMS tipico da fala antes do ganho. */
+  speechLevel: number;
+  /** Pico antes do ganho. */
+  peak: number;
+};
+
 /**
  * Prepara o trecho capturado para o Whisper:
  * - ganho automatico baseado no nivel da fala (nao no pico, para que um
@@ -112,7 +121,7 @@ function clamp16(v: number): number {
  * - limitador suave para evitar clipping;
  * - silencio curto antes e depois, o que reduz palavras cortadas.
  */
-export function prepareForStt(pcm: Buffer): Buffer {
+export function prepareForStt(pcm: Buffer, info?: Partial<SttPrep>): Buffer {
   const frames: number[] = [];
 
   for (let i = 0; i + FRAME <= pcm.length; i += FRAME) {
@@ -134,9 +143,13 @@ export function prepareForStt(pcm: Buffer): Buffer {
 
   const KNEE = 20000;
   const out = Buffer.alloc(pcm.length);
+  let peak = 0;
 
   for (let i = 0; i < pcm.length; i += 2) {
-    let y = pcm.readInt16LE(i) * gain;
+    const x = pcm.readInt16LE(i);
+    peak = Math.max(peak, Math.abs(x));
+
+    let y = x * gain;
     const a = Math.abs(y);
 
     if (a > KNEE) {
@@ -149,9 +162,52 @@ export function prepareForStt(pcm: Buffer): Buffer {
     out.writeInt16LE(clamp16(y), i);
   }
 
+  if (info) {
+    info.gain = gain;
+    info.speechLevel = speechLevel;
+    info.peak = peak;
+  }
+
   const pad = Buffer.alloc((SAMPLE_RATE / 1000) * 2 * 200); // 200 ms
 
   return Buffer.concat([pad, out, pad]);
+}
+
+/** Le um WAV PCM 16-bit mono 16 kHz (aceita chunks extras no cabecalho). */
+export function readWav(file: Buffer): Buffer {
+  if (file.toString("ascii", 0, 4) !== "RIFF" || file.toString("ascii", 8, 12) !== "WAVE") {
+    throw new Error("Arquivo nao e WAV");
+  }
+
+  let offset = 12;
+  let format: { channels: number; rate: number; bits: number } | undefined;
+
+  while (offset + 8 <= file.length) {
+    const id = file.toString("ascii", offset, offset + 4);
+    const size = file.readUInt32LE(offset + 4);
+    const body = offset + 8;
+
+    if (id === "fmt ") {
+      format = {
+        channels: file.readUInt16LE(body + 2),
+        rate: file.readUInt32LE(body + 4),
+        bits: file.readUInt16LE(body + 14),
+      };
+    }
+
+    if (id === "data") {
+      if (!format || format.channels !== 1 || format.rate !== SAMPLE_RATE || format.bits !== 16) {
+        throw new Error(
+          `WAV precisa ser mono 16 kHz 16-bit (recebido: ${JSON.stringify(format)})`,
+        );
+      }
+      return file.subarray(body, Math.min(file.length, body + size));
+    }
+
+    offset = body + size + (size % 2);
+  }
+
+  throw new Error("WAV sem chunk data");
 }
 
 export type VadOptions = {
@@ -167,11 +223,45 @@ export type VadOptions = {
   maxMs?: number;
 };
 
+export type VadStart = {
+  level: number;
+  start: number;
+  noise: number;
+};
+
+export type VadSegment = {
+  /** Duracao do audio entregue, em ms. */
+  durationMs: number;
+  /** Tempo com nivel de fala, em ms. */
+  speechMs: number;
+  /** Maior nivel RMS (mediana de 3 frames) durante a frase. */
+  maxLevel: number;
+  /** Nivel RMS medio dos frames com fala. */
+  avgSpeechLevel: number;
+  noise: number;
+  start: number;
+  end: number;
+  /** Por que a frase terminou. */
+  reason: "silencio" | "limite";
+};
+
+export type VadMeter = {
+  frames: number;
+  noise: number;
+  avgLevel: number;
+  maxLevel: number;
+  speaking: boolean;
+  start: number;
+  end: number;
+};
+
 /**
  * Detector de atividade de voz por energia, com:
  * - filtro passa-alta antes da medicao;
+ * - calibracao inicial pela mediana (um estalo na conexao nao estraga);
  * - estimativa de ruido que desce rapido e sobe devagar (nao "aprende"
  *   a fala como se fosse ruido);
+ * - mediana de 3 frames: ignora estalos isolados de 20 ms;
  * - inicio por janela (N de M frames altos) em vez de frames consecutivos,
  *   pois a fala tem pausas naturais entre silabas;
  * - histerese entre limiar de inicio e de continuacao.
@@ -186,15 +276,24 @@ export class Vad {
   private recent: number[] = [];
   private quiet = 0;
   private speechFrames = 0;
+  private speechLevelSum = 0;
+  private maxLevel = 0;
 
   private noiseFloor = 0;
-  private calibrationFrames = 0;
+  private calibration: number[] = [];
+  private calibrated = false;
+
+  // Medidor periodico (para logs).
+  private meterFrames = 0;
+  private meterSum = 0;
+  private meterMax = 0;
 
   private readonly PRE_FRAMES = 20; // 400 ms de pre-roll
   private readonly WINDOW_FRAMES = 10; // janela de 200 ms
   private readonly START_FRAMES = 5; // 100 ms altos dentro da janela
   private readonly MIN_SPEECH_FRAMES = 10; // 200 ms de fala real
   private readonly KEEP_TAIL_FRAMES = 15; // 300 ms de silencio no fim
+  private readonly SETTLE_FRAMES = 5; // filtro assentando
   private readonly CALIBRATION_FRAMES = 25; // 500 ms
 
   private readonly startRatio: number;
@@ -205,8 +304,9 @@ export class Vad {
 
   constructor(
     options: number | VadOptions,
-    private onStart: () => void,
-    private onEnd: (pcm: Buffer) => void,
+    private onStart: (info: VadStart) => void,
+    private onEnd: (pcm: Buffer, info: VadSegment) => void,
+    private onDiscard: (reason: string, info: VadSegment) => void = () => {},
   ) {
     const o = typeof options === "number" ? { threshold: options } : options;
 
@@ -221,8 +321,28 @@ export class Vad {
     return this.noiseFloor;
   }
 
+  get isCalibrated(): boolean {
+    return this.calibrated;
+  }
+
   get speaking(): boolean {
     return this.active.length > 0;
+  }
+
+  /** Estatisticas desde a ultima chamada (para o log periodico). */
+  meter(): VadMeter {
+    const { start, end } = this.thresholds();
+    const m: VadMeter = {
+      frames: this.meterFrames,
+      noise: Math.round(this.noiseFloor),
+      avgLevel: Math.round(this.meterFrames ? this.meterSum / this.meterFrames : 0),
+      maxLevel: Math.round(this.meterMax),
+      speaking: this.speaking,
+      start: Math.round(start),
+      end: Math.round(end),
+    };
+    this.meterFrames = this.meterSum = this.meterMax = 0;
+    return m;
   }
 
   /** Descarta a frase em andamento, mas mantem a calibracao do ruido. */
@@ -232,6 +352,8 @@ export class Vad {
     this.active = [];
     this.quiet = 0;
     this.speechFrames = 0;
+    this.speechLevelSum = 0;
+    this.maxLevel = 0;
   }
 
   private thresholds() {
@@ -249,6 +371,10 @@ export class Vad {
     const b = this.filter.process(raw);
     const level = rms(b);
 
+    this.meterFrames++;
+    this.meterSum += level;
+    this.meterMax = Math.max(this.meterMax, level);
+
     // Mediana dos ultimos 3 frames: ignora estalos isolados de 20 ms
     // (comuns no INMP441) sem atrasar a deteccao da fala.
     this.recent.push(level);
@@ -257,20 +383,18 @@ export class Vad {
       Math.floor(this.recent.length / 2)
     ];
 
-    if (this.calibrationFrames < this.CALIBRATION_FRAMES) {
-      this.calibrationFrames++;
-
-      // Ignora os primeiros frames: o filtro ainda esta assentando.
-      if (this.calibrationFrames > 5) {
-        const n = this.calibrationFrames - 5;
-        this.noiseFloor += (level - this.noiseFloor) / n;
-      }
+    if (!this.calibrated) {
+      this.calibration.push(level);
 
       this.pre.push(b);
       if (this.pre.length > this.PRE_FRAMES) this.pre.shift();
 
-      if (this.calibrationFrames === this.CALIBRATION_FRAMES) {
-        console.log("[VAD] Ruido inicial:", Math.round(this.noiseFloor));
+      if (this.calibration.length >= this.CALIBRATION_FRAMES) {
+        // Mediana: robusta a estalos e a uma palavra no momento da conexao.
+        const sorted = this.calibration.slice(this.SETTLE_FRAMES).sort((x, y) => x - y);
+        this.noiseFloor = sorted[Math.floor(sorted.length / 2)];
+        this.calibrated = true;
+        this.calibration = [];
       }
 
       return;
@@ -309,61 +433,65 @@ export class Vad {
         this.window = [];
 
         this.speechFrames = loudCount;
+        this.speechLevelSum = smooth * loudCount;
+        this.maxLevel = smooth;
         this.quiet = 0;
 
-        console.log(
-          "[VAD] Fala detectada | nivel:",
-          Math.round(smooth),
-          "| inicio:",
-          Math.round(start),
-          "| ruido:",
-          Math.round(this.noiseFloor),
-        );
-
-        this.onStart();
+        this.onStart({
+          level: Math.round(smooth),
+          start: Math.round(start),
+          noise: Math.round(this.noiseFloor),
+        });
       }
 
       return;
     }
 
     this.active.push(b);
+    this.maxLevel = Math.max(this.maxLevel, smooth);
 
     if (smooth >= end) {
       this.speechFrames++;
+      this.speechLevelSum += smooth;
       this.quiet = 0;
     } else {
       this.quiet++;
     }
 
-    const finished =
-      this.quiet >= this.silenceFrames || this.active.length >= this.maxFrames;
+    const bySilence = this.quiet >= this.silenceFrames;
+    const byLimit = this.active.length >= this.maxFrames;
 
-    if (!finished) return;
+    if (!bySilence && !byLimit) return;
 
     const valid = this.speechFrames >= this.MIN_SPEECH_FRAMES;
 
     const trimFrames = Math.max(0, this.quiet - this.KEEP_TAIL_FRAMES);
     const frames = this.active.slice(0, this.active.length - trimFrames);
 
-    // O fim da frase vira o pre-roll da proxima, sem perder audio.
+    // Se cortou pelo limite, o fim vira o pre-roll da proxima frase.
     const tail = this.active.slice(-this.PRE_FRAMES);
 
     const pcm = Buffer.concat(frames);
 
+    const info: VadSegment = {
+      durationMs: Math.round(pcm.length / (SAMPLE_RATE * 2) * 1000),
+      speechMs: this.speechFrames * FRAME_MS,
+      maxLevel: Math.round(this.maxLevel),
+      avgSpeechLevel: Math.round(this.speechLevelSum / Math.max(1, this.speechFrames)),
+      noise: Math.round(this.noiseFloor),
+      start: Math.round(start),
+      end: Math.round(end),
+      reason: bySilence ? "silencio" : "limite",
+    };
+
     this.reset();
-    this.pre = this.quiet >= this.silenceFrames ? [] : tail;
+    this.pre = bySilence ? [] : tail;
 
     if (!valid) {
-      console.log("[VAD] Ruido curto descartado");
+      this.onDiscard("fala curta demais (estalo ou ruido)", info);
       return;
     }
 
-    console.log(
-      "[VAD] Audio capturado:",
-      (pcm.length / (SAMPLE_RATE * 2)).toFixed(2),
-      "segundos",
-    );
-
-    this.onEnd(pcm);
+    this.onEnd(pcm, info);
   }
 }

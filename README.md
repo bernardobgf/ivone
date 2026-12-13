@@ -9,25 +9,63 @@ node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
 Substitua ROBOT_TOKEN pelo resultado. Opcional: GROQ_API_KEY em https://console.groq.com/keys. Execute `npm run dev`; em outro terminal `npm run simulate`. Digite `Ivone, você está bonita hoje` ou `/touch`. Sem chave, o simulador usa regras locais; áudio real exige Groq. `npm test`, `npm run typecheck`, `npm run build`.
 
 ## Protocolo firmware
-Conectar a ws://IP_DO_PC:3000/robot com cabeçalho Authorization: Bearer TOKEN. Uma conexão por vez. Enviar continuamente frames binários de exatamente 640 bytes: PCM signed 16-bit little endian, mono 16 kHz, 320 amostras/20ms. INMP441 fornece 24 bits em slots de 32; converter no firmware. Não enviar WAV nem JSON base64. Touch independente: {"type":"touch","pressed":true}. Recebe {"type":"face","emotion":"SHY","durationMs":3500}, reaction (emotion/action/reply) e error. Firmware desenha olhos e boca. O texto reply não é áudio. Responder ping/pong e reconectar com backoff.
+Firmware em `esp32/esp32.ino` (ESP32 + INMP441 + OLED). Conectar a ws://IP_DO_PC:3000/robot com cabeçalho Authorization: Bearer TOKEN. Se o robô reconectar com uma conexão antiga ainda aberta, o servidor encerra a antiga. Enviar continuamente frames binários de exatamente 640 bytes: PCM signed 16-bit little endian, mono 16 kHz, 320 amostras/20ms. Não enviar WAV nem JSON base64. Touch independente: {"type":"touch","pressed":true}. Recebe {"type":"face","emotion":"SHY","durationMs":3500}, reaction (emotion/action/reply) e error.
+
+Diagnóstico (opcional, já no firmware): ao conectar envia `{"type":"hello","firmware":"ivone-2","reset":"brownout|poweron|...","micReady":true,"micShift":14,"rssi":-60}` e a cada 5 s `{"type":"status","fps":50,"rms":..,"peak":..,"clipped":..,"rawZero":0,"rawStuck":0,"rawDc":..,"i2sErrors":0,"loopMaxMs":..,"sendFail":0,"rssi":..,"heap":..,"uptime":..,"micReady":true}`.
+
+Ajustes no firmware: `MIC_SHIFT 14` (antes `>> 16`, voz 4x mais baixa), limitador suave, `WiFi.setSleep(false)` (o modo economia gera picos de corrente periódicos), reinício automático do I2S se só chegarem zeros por 3 s, e motivo do último reinício (brownout) no Serial.
 
 ## Escuta
-Palavra de ativação: **Ivone** (no início, "Ivone, abre o YouTube", ou no fim, "Abre o YouTube, Ivone"). Dizer só "Ivone" deixa o robô ouvindo por 8 s.
+Palavra de ativação: **Ivone**, no início ("Ivone, abre o YouTube", "Oi Ivone…", "E aí, Ivone…") ou no fim ("Abre o YouTube, Ivone"). Dizer só "Ivone" deixa o robô ouvindo por 8 s, e aí pode falar sem o nome.
 
-Pipeline do áudio no servidor:
-1. Filtro passa-alta (90 Hz) em cada frame: remove offset DC do INMP441 e zumbido grave.
-2. VAD por energia (não é detector de fala semântico): ruído estimado continuamente (desce rápido, sobe devagar), início quando 5 de 10 frames (100 de 200 ms) ficam 3x acima do ruído, fim após `VAD_SILENCE_MS` (padrão 700 ms) abaixo de 2,5x o ruído. Usa a mediana de 3 frames, então estalos isolados de 20 ms não iniciam nem prolongam frases. Pré-roll de 400 ms, limite de 12 s.
-3. Ganho automático (até +24 dB) e limitador suave antes do Whisper; 200 ms de silêncio nas bordas.
-4. Filtro de alucinações do Whisper ("Legendas pela comunidade Amara.org", "Obrigado por assistir"...) e de trechos com confiança muito baixa.
+Como o Whisper escreve o nome de vários jeitos, a detecção é aproximada: aceita as grafias que apareceram nos testes (Ivone, Ivonne, Yvonne, Iwone, Fivone, Vone, "I vone", "E vone"…) e palavras a 1 letra de "ivone"; recusa Ivonete/Ivonette, ícone, "E você", "E vou", Ivo.
 
-O servidor escuta o tempo todo, inclusive enquanto processa: frases ditas durante o processamento entram numa fila (máx. 3, descartadas após 15 s). `VAD_THRESHOLD` é o nível mínimo (RMS após o filtro); o limiar real se adapta ao ruído. Com `DEBUG_AUDIO=true`, o servidor grava em `debug-audio.wav` exatamente o que foi enviado ao Whisper e mostra a confiança de cada trecho.
+Pipeline:
+1. Filtro passa-alta (90 Hz) por frame.
+2. VAD por energia: calibração pela mediana (um estalo na conexão não estraga), ruído que desce rápido e sobe devagar, início com 5 de 10 frames 3x acima do ruído, fim após `VAD_SILENCE_MS` abaixo de 2,5x. Mediana de 3 frames ignora estalos de 20 ms. Pré-roll 400 ms, limite 12 s.
+3. Ganho automático (até +24 dB) e limitador suave; 200 ms de silêncio nas bordas.
+4. Whisper com prompt só com o nome (`WHISPER_PROMPT=Ivone.`). Um prompt com lista de palavras ("Netflix, YouTube, Fire Stick") fazia o Whisper devolver a própria lista quando o áudio era ruim. Eco do prompt, "E aí", "Obrigado.", "Legendas pela comunidade Amara.org" etc. são descartados.
+5. Se uma fala curta e clara vier sem o nome e o primeiro resultado for duvidoso, uma segunda tentativa com `STT_FALLBACK_MODEL` (turbo) procura só o nome. Ação vinda da segunda tentativa nunca é executada direto: o robô pede para repetir.
+6. Confiança (`alta`/`media`/`baixa`, pelo avg_logprob e no_speech_prob do Whisper). Ações reais na TV exigem confiança média ou alta (alta se o nome foi aproximado); com confiança baixa o robô mostra CURIOUS, responde "Não entendi direito. Pode repetir?" e fica ouvindo 8 s.
+7. Comandos aceitam vários jeitos de falar: abre/abriu/coloca/bota/liga/quero ver/vamos assistir + YouTube/Netflix (ou só o nome do app), pausa/dá play/continua/para o vídeo, volta, início/tela inicial, sobe/pra cima, desce, esquerda, direita, ok/seleciona/confirma. "Não abre o Netflix" não abre.
 
-**Nível do microfone (firmware):** a fala deve chegar ao servidor com RMS entre ~1000 e 8000. Se o log `[VAD] Fala detectada | nivel:` mostrar valores abaixo de ~800 falando a 1 m, aumente o ganho na conversão 24→16 bits do INMP441 (ex.: `amostra32 >> 14` em vez de `>> 16`, saturando em ±32767). Ganho digital no servidor não recupera detalhe que se perdeu no firmware.
+O servidor escuta o tempo todo: frases ditas durante o processamento entram numa fila (máx. 3, descartadas após 15 s).
 
-Áudio contínuo circula na LAN; trechos detectados são enviados à Groq se configurada. Sem persistência local de áudio/transcrições (exceto `DEBUG_AUDIO`). Ruído e TV podem disparar VAD. Informe pessoas próximas e desligue o microfone quando necessário. Não exponha porta 3000 à internet; WS sem TLS apenas para rede privada confiável. Token não protege contra escuta da rede.
+## Logs e depuração
+Formato: `20:03:59.706 INFO  [#1 STT] Transcrito  texto=Ivone. conf=alta logprob=-0.53 ms=469 ganho=7.20`. Cada frase tem um número (`#1`, `#2`…) seguido por VAD → STT → DECISAO → FIRE TV/IA. `LOG_LEVEL=debug` mostra também cada trecho do Whisper, nível do microfone a cada 5 s, expressões enviadas e respostas da IA.
+
+`DEBUG_AUDIO=true` grava cada frase em `debug/` (`.wav` exatamente como foi ao Whisper + `.json` com VAD, transcrição, segunda tentativa, decisão e tempos; guarda as últimas 200) e liga os logs de debug.
+
+## Diagnóstico do microfone
+O servidor analisa o áudio que chega e o status do firmware e avisa (só quando o problema aparece ou some; `GET /health` mostra o estado atual em `microphone`):
+
+| Código | O que indica | Verificar |
+|---|---|---|
+| SEM_SINAL | só zeros | VDD 3.3V e GND do INMP441, fio SD, L/R no GND, mic queimado |
+| TRAVADO | valor fixo | fios SCK/WS, SD em curto |
+| MUDO | sinal quase nulo | tensão baixa no mic, mic danificado, conversão de bits |
+| SATURADO | áudio no limite | MIC_SHIFT pequeno demais, bits desalinhados |
+| QUEDAS | buracos de zeros | mau contato (jumpers/protoboard) |
+| REPETIDO | frames iguais | firmware reenviando buffer |
+| INTERFERENCIA | estalos periódicos | Wi-Fi puxando corrente: capacitor 100nF + 10µF no VDD do mic, fios curtos, boa fonte |
+| RUIDO_ALTO | ruído de fundo alto | TV/ventilador ou ruído elétrico |
+| FRAMES | ≠ 50 frames/s | loop do firmware lento, Wi-Fi fraco |
+| BROWNOUT | ESP32 reiniciou por queda de tensão | fonte/cabo USB, capacitor 100–470µF |
+| LOOP_LENTO, I2S, WIFI_FRACO, ENVIO | status do firmware | ver mensagem no log |
+
+A gravação real do robô (`tests/audio/mic/real-gravacao-robo.wav`) mostra INTERFERENCIA a cada ~60 ms e voz chegando com RMS ~500 (abafada: só ~2% da energia acima de 1,6 kHz). Com esse sinal o Whisper confunde "Ivone" com "E aí"/"E vou"; o servidor compensa parte, mas a correção definitiva é no hardware/firmware.
+
+## Testes
+- `npm test`: testes sem rede (VAD em todo o corpus de áudio, nome, comandos, confiança, decisão, diagnóstico do microfone).
+- `npm run replay -- tests/audio/mic`: pipeline completo com a Groq nas gravações de teste, comparando com `tests/audio/phrases.tsv`. Também aceita `debug` (gravações do servidor), `--filtro=`, `--sem-stt`, `--verbose`.
+- `npm run diagnose -- arquivo.wav`: só o diagnóstico do microfone e o VAD.
+- `tests/audio/clean`: frases sintéticas (voz Maria do Windows, `tests/tools/generate-tts.ps1`). `tests/audio/mic`: as mesmas, degradadas como o microfone do robô (`tests/tools/degrade.py`). `tests/audio/abafado`: pior caso, sem agudos.
+- Para transformar um erro real em teste: copie o `.wav` de `debug/` para `tests/audio/mic` e adicione a frase falada em `tests/audio/phrases.tsv`.
+
+Privacidade: áudio contínuo circula na LAN; trechos detectados são enviados à Groq. Sem persistência local (exceto `DEBUG_AUDIO`). Não exponha a porta 3000 à internet; WS sem TLS apenas para rede privada confiável.
 
 ## Fire TV
 Opcional: instalar Android platform-tools, habilitar depuração ADB na Fire TV, autorizar computador, executar `adb connect IP:5555`, verificar `adb devices`, configurar FIRE_TV_ADDRESS=IP:5555. Apps/pacotes variam por aparelho. Ações limitadas a lista fixa, nome obrigatório; reconhecimento de nome não é autenticação de voz. Não usar para ações sensíveis. Desabilitar ADB quando não utilizado.
 
 ## Limitações
-Firmware ainda não incluído; sem TTS, memória persistente, wake word local ou VAD neural. Modelos Groq configuráveis e sujeitos a disponibilidade. Não há garantia de reconhecimento de destinatário da fala. Testar com hardware real antes de uso contínuo.
+Sem TTS, memória persistente, wake word local (o nome depende do Whisper) ou VAD neural. Modelos Groq configuráveis e sujeitos a disponibilidade. Não há garantia de reconhecimento de destinatário da fala. Testar com hardware real antes de uso contínuo.

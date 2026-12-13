@@ -43,6 +43,41 @@ export const idleReaction: Reaction = {
   reply: "",
 };
 
+// ---------------------------------------------------------------------------
+// Palavra de ativacao
+// ---------------------------------------------------------------------------
+
+export const WAKE_NAME = "Ivone";
+
+/** Chave fonetica do nome, apos phonetic(). */
+const WAKE_KEY = "ivone";
+
+/**
+ * Grafias que o Whisper produziu para "Ivone" em testes com o microfone
+ * do robo (tests/audio): Ivone, Ivonne, Yvonne, Iwone, Fivone, Vone,
+ * "I vone", "E vone". Todas viram "ivone"/"vone"/"fivone" em phonetic().
+ */
+const EXACT_KEYS = new Set(["ivone", "ivoni", "ivon", "vone", "fivone"]);
+
+/** Segunda parte de nomes que o Whisper separa em duas palavras. */
+const SPLIT_TAILS = new Set(["vone", "voni", "von"]);
+/** Separacoes menos certas ("Abre o YouTube e voe"): contam como aproximadas. */
+const SPLIT_TAILS_FUZZY = new Set(["voe"]);
+const SPLIT_HEADS = new Set(["i", "e", "hi", "ei", "y"]);
+
+/** Palavras reais a distancia 1 de "ivone" que nao podem ativar. */
+const BLOCKED_KEYS = new Set(["icone", "ione"]);
+
+/** Interjeicoes que podem vir antes do nome e nao fazem parte do comando. */
+const INTERJECTIONS = new Set([
+  "oi", "ola", "ei", "ey", "hey", "o", "oh", "ah", "eh", "e", "ai", "alo",
+  "psiu", "opa", "hum", "hm", "entao", "bom",
+]);
+
+/** Quantas palavras no inicio (ou no fim) podem conter o nome. */
+const START_WINDOW = 4;
+const END_WINDOW = 2;
+
 export function normalize(text: string): string {
   return text
     .normalize("NFD")
@@ -51,85 +86,242 @@ export function normalize(text: string): string {
     .trim();
 }
 
-export const WAKE_NAME = "Ivone";
+/** Aproxima como a palavra soa: y->i, w->v, sem h, sem letras dobradas. */
+export function phonetic(word: string): string {
+  let k = normalize(word).replace(/[^a-z]/g, "");
+  k = k.replace(/ph/g, "f").replace(/y/g, "i").replace(/w/g, "v").replace(/h/g, "");
+  k = k.replace(/(.)\1+/g, "$1");
+  // "Evone"/"Evonne" soam como "Ivone".
+  if (k.length >= 4 && k.startsWith("e")) k = "i" + k.slice(1);
+  return k;
+}
 
-// Variacoes que o Whisper costuma produzir para "Ivone":
-// Ivone, Yvone, Ivonne, Yvonne, Ivoni, "I vone", Evone.
-// Nomes maiores como "Ivonete" nao disparam (\b exige o fim da palavra).
-const NAME = String.raw`(?:[iy]|e)\s?vonn?(?:e|i|y)?`;
+export function levenshtein(a: string, b: string): number {
+  const row = Array.from({ length: b.length + 1 }, (_, i) => i);
 
-// Interjeicoes que podem vir antes do nome: "Oi, Ivone", "Ô Ivone",
-// "E aí, Ivone", "Ei Ivone".
-const PREFIX = String.raw`(?:(?:oi|ola|ei|ey|hey|o|oh|ah|eh|e ai|alo|psiu)[\s,!.:;\-]+){0,2}`;
+  for (let i = 1; i <= a.length; i++) {
+    let prev = row[0];
+    row[0] = i;
 
-const LEAD = String.raw`^[\s"'\-.,]*`;
+    for (let j = 1; j <= b.length; j++) {
+      const tmp = row[j];
+      row[j] = Math.min(
+        row[j] + 1,
+        row[j - 1] + 1,
+        prev + (a[i - 1] === b[j - 1] ? 0 : 1),
+      );
+      prev = tmp;
+    }
+  }
 
-const WAKE_START = new RegExp(`${LEAD}${PREFIX}${NAME}\\b[\\s,.!?:;\\-]*`, "i");
+  return row[b.length];
+}
 
-// Nome no final: "Abre o Netflix, Ivone."
-const WAKE_END = new RegExp(`[\\s,.!?:;\\-]+${NAME}[\\s.!?]*$`, "i");
+type Token = { text: string; norm: string; start: number; end: number };
 
-function prepared(text: string) {
-  const original = text.normalize("NFC");
-  const n = normalize(original);
+function tokenize(text: string): Token[] {
+  const tokens: Token[] = [];
 
-  // normalize() remove apenas acentos combinantes, entao em NFC o
-  // comprimento e o mesmo e os indices valem para o texto original.
-  return { n, source: n.length === original.length ? original : n };
+  for (const m of text.matchAll(/[\p{L}\p{N}]+(?:['’-][\p{L}]+)*/gu)) {
+    tokens.push({
+      text: m[0],
+      norm: normalize(m[0]),
+      start: m.index!,
+      end: m.index! + m[0].length,
+    });
+  }
+
+  return tokens;
+}
+
+export type WakeMatch = {
+  /** Como o nome apareceu no texto. */
+  heard: string;
+  /** exato: grafia conhecida; aproximado: parecido (distancia 1). */
+  method: "exato" | "aproximado";
+  distance: number;
+  position: "inicio" | "meio" | "fim";
+  /** Indices no texto (NFC) do trecho com o nome. */
+  start: number;
+  end: number;
+  /** Primeira e ultima palavra (indice) que formam o nome. */
+  firstToken: number;
+  lastToken: number;
+};
+
+function scoreKey(key: string): { method: WakeMatch["method"]; distance: number } | null {
+  if (key.length < 3 || BLOCKED_KEYS.has(key)) return null;
+  if (EXACT_KEYS.has(key)) return { method: "exato", distance: 0 };
+
+  const d = levenshtein(key, WAKE_KEY);
+  if (d <= 1 && key.length >= 4) return { method: "aproximado", distance: d };
+
+  return null;
+}
+
+/** Procura o nome nas primeiras ou ultimas palavras da frase. */
+export function findWakeWord(input: string): WakeMatch | null {
+  const text = input.normalize("NFC");
+  const tokens = tokenize(text);
+  const n = tokens.length;
+
+  let best: WakeMatch | null = null;
+
+  const consider = (first: number, last: number, key: string, forceFuzzy = false) => {
+    let score = scoreKey(key);
+    if (score && forceFuzzy) score = { method: "aproximado", distance: 1 };
+    if (!score) return;
+
+    const inStart = first < START_WINDOW;
+    const inEnd = last >= n - END_WINDOW;
+    if (!inStart && !inEnd) return;
+
+    // Todas as palavras antes do nome sao interjeicoes?
+    const onlyInterjections = tokens
+      .slice(0, first)
+      .every((t) => INTERJECTIONS.has(t.norm));
+
+    const position: WakeMatch["position"] =
+      onlyInterjections ? "inicio" : inEnd && last === n - 1 ? "fim" : "meio";
+
+    const match: WakeMatch = {
+      heard: text.slice(tokens[first].start, tokens[last].end),
+      method: score.method,
+      distance: score.distance,
+      position,
+      start: tokens[first].start,
+      end: tokens[last].end,
+      firstToken: first,
+      lastToken: last,
+    };
+
+    if (!best || match.distance < best.distance) best = match;
+  };
+
+  for (let i = 0; i < n; i++) {
+    consider(i, i, phonetic(tokens[i].text));
+
+    // "I vone", "E vone", "Hi Vonne"
+    if (i + 1 < n && SPLIT_HEADS.has(tokens[i].norm)) {
+      const tail = phonetic(tokens[i + 1].text);
+      if (SPLIT_TAILS.has(tail)) consider(i, i + 1, "ivone");
+      else if (SPLIT_TAILS_FUZZY.has(tail)) consider(i, i + 1, "ivone", true);
+    }
+  }
+
+  return best;
 }
 
 export function named(text: string): boolean {
-  const n = normalize(text);
-  return WAKE_START.test(n) || WAKE_END.test(n);
+  return findWakeWord(text) !== null;
 }
 
-export function removeWakeWord(text: string): string {
-  const { n, source } = prepared(text);
+/** Remove o nome (e interjeicoes antes dele) e devolve o comando. */
+export function removeWakeWord(input: string, match = findWakeWord(input)): string {
+  const text = input.normalize("NFC");
+  if (!match) return text.trim();
 
-  const start = n.match(WAKE_START);
+  const before =
+    match.position === "inicio" ? "" : text.slice(0, match.start);
+  const after = text.slice(match.end);
 
-  if (start) {
-    return source.slice(start[0].length).trim();
+  return (before + " " + after)
+    .replace(/^[\s,.!?;:\-–—"']+/, "")
+    .replace(/[\s,;:\-–—]+$/, "")
+    .replace(/\s+([,.!?;:])/g, "$1")
+    .replace(/,\s*([.!?])/g, "$1")
+    .replace(/([,;:])(\s*[,;:])+/g, "$1")
+    .replace(/\s+/g, " ")
+    .replace(/^[,.!?;:]+$/, "")
+    .trim();
+}
+
+// ---------------------------------------------------------------------------
+// Comandos para a Fire TV
+// ---------------------------------------------------------------------------
+
+/** Palavras do comando, sem acentos e pontuacao. */
+function words(text: string): string {
+  return normalize(text)
+    .replace(/[^a-z0-9\s]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+const OPEN_VERBS =
+  /\b(abre|abra|abrir|abri|abriu|liga|ligue|ligar|coloca|coloque|colocar|coloquei|bota|bote|botar|poe|por|inicia|inicie|iniciar|entra|entre|entrar|vai|va|vamos|ir|quero|queria|mostra|mostre|mostrar|toca|toque|passa|bota|assistir|assisti|ver|acessa|acesse|acessar|pode|poderia|chama)\b/;
+
+const YOUTUBE = /\b(you ?tube|youtub|yutube|iutube|iu tube|iutubi|youtubi|yu tube)\b/;
+const NETFLIX = /\b(net ?flix|netiflix|netflics|netflex|neflix|netfliques)\b/;
+
+const NEGATION = /\b(nao|nunca|jamais)\b/;
+
+export type ActionMatch = {
+  action: Reaction["action"];
+  /** Regra que reconheceu, para os logs. */
+  rule: string;
+};
+
+export function matchAction(text: string): ActionMatch {
+  const t = words(removeWakeWord(text));
+  const count = t ? t.split(" ").length : 0;
+  const none = (rule: string): ActionMatch => ({ action: "NONE", rule });
+
+  if (!t) return none("vazio");
+
+  // "Nao abre o Netflix" nao pode abrir o Netflix.
+  if (NEGATION.test(t)) return none("negacao");
+
+  const youtube = YOUTUBE.test(t);
+  const netflix = NETFLIX.test(t);
+
+  if (youtube !== netflix) {
+    // Com verbo ("coloca o YouTube") ou so o nome ("YouTube", "o Netflix").
+    if (OPEN_VERBS.test(t) || count <= 2) {
+      return {
+        action: youtube ? "YOUTUBE" : "NETFLIX",
+        rule: OPEN_VERBS.test(t) ? "verbo+app" : "so-app",
+      };
+    }
+    return none("app sem verbo");
   }
 
-  const end = n.match(WAKE_END);
-
-  if (end && end.index !== undefined) {
-    return source.slice(0, end.index).trim();
+  if (
+    /\b(pausa|pause|pausar|pausa ai|despausa|despausar|continua|continue|continuar|retoma|retome|retomar|play|plei|solta|resume)\b/.test(t) ||
+    /\b(da|de|aperta) (o )?(play|pause)\b/.test(t) ||
+    /\b(para|pare|parar) (o|a|esse|essa|este|esta) (video|filme|serie|musica|episodio)\b/.test(t)
+  ) {
+    return { action: "PLAY_PAUSE", rule: "play/pause" };
   }
 
-  return text.trim();
+  if (/\b(inicio|home|tela inicial|menu inicial|menu principal|pagina inicial|tela principal)\b/.test(t)) {
+    return { action: "HOME", rule: "inicio" };
+  }
+
+  // Direcoes e OK so em frases curtas ("Ivone, pra cima").
+  if (count <= 5) {
+    if (/\b(cima|sobe|suba|subir)\b/.test(t)) return { action: "UP", rule: "cima" };
+    if (/\b(baixo|desce|desca|descer)\b/.test(t)) return { action: "DOWN", rule: "baixo" };
+    if (/\besquerda\b/.test(t)) return { action: "LEFT", rule: "esquerda" };
+    if (/\bdireita\b/.test(t)) return { action: "RIGHT", rule: "direita" };
+  }
+
+  if (/\b(volta|volte|voltar|retorna|retorne|retornar|anterior)\b|\b(pra|para) tras\b/.test(t)) {
+    return { action: "BACK", rule: "voltar" };
+  }
+
+  if (
+    count <= 4 &&
+    /\b(ok|okay|oquei|seleciona|selecione|selecionar|confirma|confirme|confirmar|clica|clique|clicar|aperta|aperte|enter|escolhe|escolha)\b/.test(t)
+  ) {
+    return { action: "OK", rule: "ok" };
+  }
+
+  return none("sem comando");
 }
 
 export function resolveAction(text: string): Reaction["action"] {
-  const t = normalize(removeWakeWord(text));
-
-  if (/\b(abre|abra|abrir|inicia|iniciar)\b/.test(t)) {
-    if (/\byoutube\b/.test(t)) return "YOUTUBE";
-    if (/\bnetflix\b/.test(t)) return "NETFLIX";
-  }
-
-  if (/\b(pausa|pause|pausar|continua|continue|retoma|retome)\b/.test(t)) {
-    return "PLAY_PAUSE";
-  }
-
-  if (/\b(volta|volte|voltar)\b/.test(t)) {
-    return "BACK";
-  }
-
-  if (/\b(inicio|home|tela inicial)\b/.test(t)) {
-    return "HOME";
-  }
-
-  if (/^(para )?cima$/.test(t)) return "UP";
-  if (/^(para )?baixo$/.test(t)) return "DOWN";
-  if (/^(para )?esquerda$/.test(t)) return "LEFT";
-  if (/^(para )?direita$/.test(t)) return "RIGHT";
-  if (/^(ok|seleciona|selecionar)$/.test(t)) {
-    return "OK";
-  }
-
-  return "NONE";
+  return matchAction(text).action;
 }
 
 export function localReaction(text: string): Reaction {
