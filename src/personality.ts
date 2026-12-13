@@ -51,22 +51,54 @@ export function normalize(text: string): string {
     .trim();
 }
 
-// Variacoes que o Whisper pode reconhecer.
-// Evitamos palavras comuns como "casa".
+export const WAKE_NAME = "Ivone";
 
-const WAKE_WORD =
-  /^(?:(?:oi|ola|ei)\s*[,!:\-]?\s+)?(?:ivone|yvone|ivoni|ivonne)\b[\s,.!?:;\-]*/i;
+// Variacoes que o Whisper costuma produzir para "Ivone":
+// Ivone, Yvone, Ivonne, Yvonne, Ivoni, "I vone", Evone.
+// Nomes maiores como "Ivonete" nao disparam (\b exige o fim da palavra).
+const NAME = String.raw`(?:[iy]|e)\s?vonn?(?:e|i|y)?`;
+
+// Interjeicoes que podem vir antes do nome: "Oi, Ivone", "Ô Ivone",
+// "E aí, Ivone", "Ei Ivone".
+const PREFIX = String.raw`(?:(?:oi|ola|ei|ey|hey|o|oh|ah|eh|e ai|alo|psiu)[\s,!.:;\-]+){0,2}`;
+
+const LEAD = String.raw`^[\s"'\-.,]*`;
+
+const WAKE_START = new RegExp(`${LEAD}${PREFIX}${NAME}\\b[\\s,.!?:;\\-]*`, "i");
+
+// Nome no final: "Abre o Netflix, Ivone."
+const WAKE_END = new RegExp(`[\\s,.!?:;\\-]+${NAME}[\\s.!?]*$`, "i");
+
+function prepared(text: string) {
+  const original = text.normalize("NFC");
+  const n = normalize(original);
+
+  // normalize() remove apenas acentos combinantes, entao em NFC o
+  // comprimento e o mesmo e os indices valem para o texto original.
+  return { n, source: n.length === original.length ? original : n };
+}
 
 export function named(text: string): boolean {
-  return WAKE_WORD.test(normalize(text));
+  const n = normalize(text);
+  return WAKE_START.test(n) || WAKE_END.test(n);
 }
 
 export function removeWakeWord(text: string): string {
-  const match = normalize(text).match(WAKE_WORD);
+  const { n, source } = prepared(text);
 
-  if (!match) return text.trim();
+  const start = n.match(WAKE_START);
 
-  return text.slice(match[0].length).trim();
+  if (start) {
+    return source.slice(start[0].length).trim();
+  }
+
+  const end = n.match(WAKE_END);
+
+  if (end && end.index !== undefined) {
+    return source.slice(0, end.index).trim();
+  }
+
+  return text.trim();
 }
 
 export function resolveAction(text: string): Reaction["action"] {

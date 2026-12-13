@@ -1,5 +1,5 @@
 import { env } from "./config.js";
-import { wav } from "./audio.js";
+import { wav, prepareForStt } from "./audio.js";
 import { writeFile } from "node:fs/promises";
 
 import {
@@ -7,6 +7,7 @@ import {
   idleReaction,
   normalize,
   named,
+  WAKE_NAME,
   resolveAction,
   reactionSchema,
   emotions,
@@ -50,19 +51,25 @@ async function request(path: string, body: BodyInit, contentType?: string) {
 }
 
 function validSegment(segment: WhisperSegment): boolean {
-  console.log("[WHISPER SEGMENT]", {
-    text: segment.text,
-    noSpeech: segment.no_speech_prob,
-    confidence: segment.avg_logprob,
-    compression: segment.compression_ratio,
-  });
+  if (process.env.DEBUG_AUDIO === "true") {
+    console.log("[WHISPER SEGMENT]", {
+      text: segment.text,
+      noSpeech: segment.no_speech_prob,
+      confidence: segment.avg_logprob,
+      compression: segment.compression_ratio,
+    });
+  }
 
-  if (
-    typeof segment.no_speech_prob === "number" &&
-    typeof segment.avg_logprob === "number" &&
-    segment.no_speech_prob > 0.8 &&
-    segment.avg_logprob < -1.2
-  ) {
+  const noSpeech = segment.no_speech_prob ?? 0;
+  const logprob = segment.avg_logprob ?? 0;
+
+  // Whisper diz que nao ha fala e tambem nao confia no texto.
+  if (noSpeech > 0.6 && logprob < -0.8) {
+    return false;
+  }
+
+  // Confianca muito baixa: quase sempre texto inventado.
+  if (logprob < -1.5) {
     return false;
   }
 
@@ -76,27 +83,40 @@ function validSegment(segment: WhisperSegment): boolean {
   return true;
 }
 
-function validTranscript(text: string): boolean {
+// Frases que o Whisper "inventa" a partir de legendas de video quando
+// ouve ruido. Sao removidas mesmo quando aparecem junto com fala real.
+const HALLUCINATIONS = [
+  /legendas? (?:pela|por) comunidade amara\.?org/g,
+  /legendado por .*$/g,
+  /obrigad[oa] por assistir/g,
+  /inscreva-se no canal/g,
+  /(?:nao esqueca de )?(?:se inscrever|deixe? (?:seu|o) like)/g,
+  /ate o proximo video/g,
+  /\[(?:musica|silencio|ruido|aplausos|risos)\]/g,
+  /\((?:musica|silencio|ruido|aplausos|risos)\)/g,
+];
+
+export function cleanTranscript(text: string): string {
+  let t = text.normalize("NFC").trim();
+  const n = normalize(t);
+
+  // So reescreve quando ha alucinacao, preservando acentos no resto.
+  if (HALLUCINATIONS.some((r) => new RegExp(r.source).test(n))) {
+    t = HALLUCINATIONS.reduce((acc, r) => acc.replace(r, " "), n);
+  }
+
+  return t.replace(/\s+/g, " ").trim();
+}
+
+export function validTranscript(text: string): boolean {
   const t = normalize(text)
-    .replace(/[.,!?;:[\]()]/g, "")
+    .replace(/[.,!?;:[\]()"'\-]/g, " ")
+    .replace(/\s+/g, " ")
     .trim();
 
   if (!t) return false;
 
-  const ignored = [
-    "musica",
-    "silencio",
-    "ruido",
-    "aplausos",
-    "obrigado por assistir",
-    "obrigada por assistir",
-    "inscreva-se no canal",
-    "ate o proximo video",
-    "legendas pela comunidade amara.org",
-    "legendas pela comunidade amaraorg",
-  ];
-
-  if (ignored.includes(t)) return false;
+  if (["musica", "silencio", "ruido", "aplausos"].includes(t)) return false;
 
   const words = t.split(/\s+/);
 
@@ -117,9 +137,11 @@ export async function transcribe(pcm: Buffer): Promise<string> {
     return "";
   }
 
-  const audio = wav(pcm);
+  // Ganho automatico + limitador: o INMP441 costuma chegar baixo.
+  const audio = wav(prepareForStt(pcm));
 
-  // Ative somente durante a depuracao.
+  // Ative somente durante a depuracao. Grava exatamente o que o
+  // Whisper recebe.
   if (process.env.DEBUG_AUDIO === "true") {
     await writeFile("debug-audio.wav", audio);
   }
@@ -137,9 +159,11 @@ export async function transcribe(pcm: Buffer): Promise<string> {
   form.append("temperature", "0");
   form.append("response_format", "verbose_json");
 
+  // Somente vocabulario. Frases completas no prompt fazem o Whisper
+  // repetir o prompt quando o audio esta ruim.
   form.append(
     "prompt",
-    "Conversa em português brasileiro. Ivone, Netflix, YouTube, televisão, Fire Stick.",
+    `${WAKE_NAME}. Português do Brasil. Netflix, YouTube, Fire Stick.`,
   );
 
   const data = (await request("audio/transcriptions", form)) as WhisperResponse;
@@ -163,7 +187,7 @@ export async function transcribe(pcm: Buffer): Promise<string> {
     text = typeof data.text === "string" ? data.text.trim() : "";
   }
 
-  text = text.slice(0, 2000);
+  text = cleanTranscript(text).slice(0, 2000);
 
   if (!validTranscript(text)) {
     console.log("[WHISPER] Audio descartado");
@@ -201,7 +225,7 @@ export async function react(text: string): Promise<Reaction> {
   }
 
   const prompt = `
-Voce e KYSONA, um pequeno robo de companhia.
+Voce e ${WAKE_NAME}, um pequeno robo de companhia (projeto KYSONA).
 
 O usuario ja passou pela validacao
 de ativacao por voz.
@@ -238,16 +262,16 @@ Nao utilize LISTENING, THINKING ou ERROR.
 
 Exemplos:
 
-"Kysona, eu te amo"
+"${WAKE_NAME}, eu te amo"
 {"emotion":"LOVE","action":"NONE","reply":"Tambem gosto de voce!"}
 
-"Kysona, voce e bonito"
+"${WAKE_NAME}, voce e bonito"
 {"emotion":"SHY","action":"NONE","reply":"Obrigado!"}
 
-"Kysona, boa noite"
+"${WAKE_NAME}, boa noite"
 {"emotion":"SLEEPY","action":"NONE","reply":"Boa noite!"}
 
-"Kysona, ah hum"
+"${WAKE_NAME}, ah hum"
 {"emotion":"IDLE","action":"NONE","reply":""}
 
 O campo reply deve ter ate 240 caracteres.

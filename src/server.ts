@@ -8,7 +8,7 @@ import { z } from "zod";
 import { env } from "./config.js";
 import { Vad, FRAME } from "./audio.js";
 import { react, transcribe } from "./ai.js";
-import { named, removeWakeWord } from "./personality.js";
+import { named, removeWakeWord, WAKE_NAME } from "./personality.js";
 import { execute } from "./firestick.js";
 
 const app = express();
@@ -38,7 +38,7 @@ app.get("/health", (_req, res) => {
 
     aiConfigured: !!env.GROQ_API_KEY,
 
-    wakeWord: "Kysona",
+    wakeWord: WAKE_NAME,
 
     fireTvEnabled: FIRE_TV_ENABLED,
   });
@@ -143,14 +143,44 @@ wss.on("connection", (ws) => {
     }, WAKE_TIMEOUT);
   }
 
-  async function processSpeech(
-    input: string | Buffer,
-    activatedAtCapture = false,
-  ) {
+  // Frases capturadas enquanto outra esta sendo processada entram na
+  // fila (antes eram descartadas, perdendo o comando dito logo apos o
+  // nome). Limite pequeno para nao responder a coisas antigas.
+  type Utterance = { input: string | Buffer; awake: boolean; at: number };
+  const queue: Utterance[] = [];
+  const MAX_QUEUE = 3;
+  const MAX_AGE = 15000;
+
+  function enqueue(input: string | Buffer, awake = false) {
+    queue.push({ input, awake, at: Date.now() });
+
+    while (queue.length > MAX_QUEUE) queue.shift();
+
+    void drain();
+  }
+
+  async function drain() {
     if (busy) return;
 
     busy = true;
 
+    try {
+      while (queue.length && ws.readyState === WebSocket.OPEN) {
+        const item = queue.shift()!;
+
+        if (Date.now() - item.at > MAX_AGE) continue;
+
+        await processSpeech(item.input, item.awake);
+      }
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function processSpeech(
+    input: string | Buffer,
+    activatedAtCapture = false,
+  ) {
     const wasAwake = activatedAtCapture || isAwake();
 
     let authorized = false;
@@ -210,7 +240,7 @@ wss.on("connection", (ws) => {
 
       const reactionStart = performance.now();
 
-      const result = await react(`Ivone, ${command}`);
+      const result = await react(`${WAKE_NAME}, ${command}`);
 
       console.log(
         `[PERFORMANCE] Interpretacao: ${(
@@ -256,20 +286,19 @@ wss.on("connection", (ws) => {
         face("IDLE");
       }
     } finally {
-      busy = false;
-
       if (!isAwake()) {
         clearTimeout(wakeTimer);
       }
-
-      vad.reset();
     }
   }
 
   let activatedAtCapture = false;
 
   const vad = new Vad(
-    env.VAD_THRESHOLD,
+    {
+      threshold: env.VAD_THRESHOLD,
+      silenceMs: env.VAD_SILENCE_MS,
+    },
 
     () => {
       activatedAtCapture = isAwake();
@@ -279,9 +308,7 @@ wss.on("connection", (ws) => {
     },
 
     (pcm) => {
-      if (!busy) {
-        void processSpeech(pcm, activatedAtCapture);
-      }
+      enqueue(pcm, activatedAtCapture);
 
       activatedAtCapture = false;
     },
@@ -322,9 +349,9 @@ wss.on("connection", (ws) => {
           throw new Error("Invalid audio frame");
         }
 
-        if (!busy) {
-          vad.push(b);
-        }
+        // Sempre escuta, mesmo processando: o robo nao tem voz
+        // (sem TTS), entao nao ha risco de ouvir a si mesmo.
+        vad.push(b);
 
         return;
       }
@@ -342,7 +369,7 @@ wss.on("connection", (ws) => {
       if (now - lastText >= 1000) {
         lastText = now;
 
-        void processSpeech(e.text);
+        enqueue(e.text);
       }
     } catch (error) {
       console.warn("[WS] Mensagem invalida", error);
@@ -362,6 +389,7 @@ wss.on("connection", (ws) => {
     clearTimeout(wakeTimer);
 
     vad.reset();
+    queue.length = 0;
 
     if (robot === ws) {
       robot = undefined;
@@ -374,5 +402,5 @@ wss.on("connection", (ws) => {
 server.listen(env.PORT, env.HOST, () => {
   console.log(`KYSONA online :${env.PORT}`);
 
-  console.log("[WAKE] Aguardando palavra Kysona");
+  console.log(`[WAKE] Aguardando a palavra ${WAKE_NAME}`);
 });
