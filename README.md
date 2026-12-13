@@ -9,9 +9,9 @@ node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
 Substitua ROBOT_TOKEN pelo resultado. Opcional: GROQ_API_KEY em https://console.groq.com/keys. Execute `npm run dev`; em outro terminal `npm run simulate`. Digite `Ivone, você está bonita hoje` ou `/touch`. Sem chave, o simulador usa regras locais; áudio real exige Groq. `npm test`, `npm run typecheck`, `npm run build`.
 
 ## Protocolo firmware
-Firmware em `esp32/esp32.ino` (ESP32 + INMP441 + OLED). Conectar a ws://IP_DO_PC:3000/robot com cabeçalho Authorization: Bearer TOKEN. Se o robô reconectar com uma conexão antiga ainda aberta, o servidor encerra a antiga. Enviar continuamente frames binários de exatamente 640 bytes: PCM signed 16-bit little endian, mono 16 kHz, 320 amostras/20ms. Não enviar WAV nem JSON base64. Touch independente: {"type":"touch","pressed":true}. Recebe {"type":"face","emotion":"SHY","durationMs":3500}, reaction (emotion/action/reply) e error.
+Firmware em `esp32/esp32.ino` (ESP32 + INMP441 + OLED). Conectar a ws://IP_DO_PC:3000/robot com cabeçalho Authorization: Bearer TOKEN. Se o robô reconectar com uma conexão antiga ainda aberta, o servidor encerra a antiga. Enviar continuamente áudio binário PCM signed 16-bit little endian, mono 16 kHz, em mensagens de 640 bytes (1 frame de 20 ms) ou múltiplos de 640 (lotes de até 25 frames). O firmware `ivone-3` captura o microfone numa tarefa FreeRTOS própria e envia lotes de até 10 frames: com 1 mensagem por frame a rede não acompanhava e só 7–8 de 50 frames/s chegavam, deixando a fala picotada. Não enviar WAV nem JSON base64. Touch independente: {"type":"touch","pressed":true}. Recebe {"type":"face","emotion":"SHY","durationMs":3500}, reaction (emotion/action/reply) e error.
 
-Diagnóstico (opcional, já no firmware): ao conectar envia `{"type":"hello","firmware":"ivone-2","reset":"brownout|poweron|...","micReady":true,"micShift":14,"rssi":-60}` e a cada 5 s `{"type":"status","fps":50,"rms":..,"peak":..,"clipped":..,"rawZero":0,"rawStuck":0,"rawDc":..,"i2sErrors":0,"loopMaxMs":..,"sendFail":0,"rssi":..,"heap":..,"uptime":..,"micReady":true}`.
+Diagnóstico (opcional, já no firmware): ao conectar envia `{"type":"hello","firmware":"ivone-2","reset":"brownout|poweron|...","micReady":true,"micShift":14,"rssi":-60}` e a cada 5 s `{"type":"status","fps":50,"sentFps":50,"dropped":0,"queueMax":3,"rms":..,"peak":..,"clipped":..,"rawZero":0,"rawStuck":0,"rawDc":..,"i2sErrors":0,"loopMaxMs":..,"sendFail":0,"rssi":..,"heap":..,"uptime":..,"micReady":true}`.
 
 Ajustes no firmware: `MIC_SHIFT 14` (antes `>> 16`, voz 4x mais baixa), limitador suave, `WiFi.setSleep(false)` (o modo economia gera picos de corrente periódicos), reinício automático do I2S se só chegarem zeros por 3 s, e motivo do último reinício (brownout) no Serial.
 
@@ -28,6 +28,8 @@ Pipeline:
 5. Se uma fala curta e clara vier sem o nome e o primeiro resultado for duvidoso, uma segunda tentativa com `STT_FALLBACK_MODEL` (turbo) procura só o nome. Ação vinda da segunda tentativa nunca é executada direto: o robô pede para repetir.
 6. Confiança (`alta`/`media`/`baixa`, pelo avg_logprob e no_speech_prob do Whisper). Ações reais na TV exigem confiança média ou alta (alta se o nome foi aproximado); com confiança baixa o robô mostra CURIOUS, responde "Não entendi direito. Pode repetir?" e fica ouvindo 8 s.
 7. Comandos aceitam vários jeitos de falar: abre/abriu/coloca/bota/liga/quero ver/vamos assistir + YouTube/Netflix (ou só o nome do app), pausa/dá play/continua/para o vídeo, volta, início/tela inicial, sobe/pra cima, desce, esquerda, direita, ok/seleciona/confirma. "Não abre o Netflix" não abre.
+
+Cada frase registra quanto áudio se perdeu no caminho (`audioPerdido`); acima de 40% ações reais são bloqueadas e o robô pede para repetir.
 
 O servidor escuta o tempo todo: frases ditas durante o processamento entram numa fila (máx. 3, descartadas após 15 s).
 
@@ -49,7 +51,9 @@ O servidor analisa o áudio que chega e o status do firmware e avisa (só quando
 | REPETIDO | frames iguais | firmware reenviando buffer |
 | INTERFERENCIA | estalos periódicos | Wi-Fi puxando corrente: capacitor 100nF + 10µF no VDD do mic, fios curtos, boa fonte |
 | RUIDO_ALTO | ruído de fundo alto | TV/ventilador ou ruído elétrico |
-| FRAMES | ≠ 50 frames/s | loop do firmware lento, Wi-Fi fraco |
+| FRAMES / REDE | menos de 50 frames/s chegando (fala picotada) | firmware antigo (envio 1 frame por vez), Wi-Fi fraco |
+| I2S_LENTO | o próprio microfone entrega menos de 50 frames/s | SAMPLE_RATE, fios SCK/WS, tarefa de áudio |
+| AUDIO_DESCARTADO | fila do ESP32 cheia | rede não acompanha |
 | BROWNOUT | ESP32 reiniciou por queda de tensão | fonte/cabo USB, capacitor 100–470µF |
 | LOOP_LENTO, I2S, WIFI_FRACO, ENVIO | status do firmware | ver mensagem no log |
 

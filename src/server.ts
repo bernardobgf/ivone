@@ -6,7 +6,7 @@ import { WebSocketServer, WebSocket } from "ws";
 import { z } from "zod";
 
 import { env } from "./config.js";
-import { Vad, FRAME } from "./audio.js";
+import { Vad, FRAME, splitFrames, MAX_FRAMES_PER_MESSAGE } from "./audio.js";
 import { react, transcribeWithFallback, sttPrompt, fallbackModel, type Transcription } from "./ai.js";
 import { WAKE_NAME } from "./personality.js";
 import { decide, type Decision } from "./decide.js";
@@ -24,7 +24,7 @@ const server = createServer(app);
 
 const wss = new WebSocketServer({
   noServer: true,
-  maxPayload: 4096,
+  maxPayload: FRAME * MAX_FRAMES_PER_MESSAGE + 1024,
 });
 
 let robot: WebSocket | undefined;
@@ -121,6 +121,11 @@ const firmwareStatus = z
     micReady: z.boolean(),
     firmware: z.string(),
     micShift: z.number(),
+    sentFps: z.number(),
+    sendsPerSec: z.number(),
+    dropped: z.number(),
+    queueMax: z.number(),
+    batch: z.number(),
   })
   .partial();
 
@@ -155,6 +160,9 @@ wss.on("connection", (ws, req: { socket?: { remoteAddress?: string } } = {}) => 
 
   // Estatisticas de recepcao para o log periodico.
   let framesInWindow = 0;
+  let totalFrames = 0;
+  let speechStartAt = 0;
+  let speechStartFrames = 0;
   let invalidFrames = 0;
   let lastFrameAt = 0;
   let connectedAt = Date.now();
@@ -218,14 +226,18 @@ wss.on("connection", (ws, req: { socket?: { remoteAddress?: string } } = {}) => 
     input: string | Buffer;
     awake: boolean;
     at: number;
-    vad?: VadSegment;
+    vad?: VadSegment & { lossPct?: number };
   };
 
   const queue: Utterance[] = [];
   const MAX_QUEUE = 3;
   const MAX_AGE = 15000;
 
-  function enqueue(input: string | Buffer, awake = false, vad?: VadSegment): number {
+  function enqueue(
+    input: string | Buffer,
+    awake = false,
+    vad?: VadSegment & { lossPct?: number },
+  ): number {
     const id = ++utteranceCounter;
     queue.push({ id, input, awake, at: Date.now(), vad });
 
@@ -332,6 +344,16 @@ wss.on("connection", (ws, req: { socket?: { remoteAddress?: string } } = {}) => 
             ganho: t.prep?.gain,
           });
         }
+      }
+
+      // Fala picotada (audio perdido no caminho): o texto nao e confiavel.
+      const lossPct = item.vad?.lossPct ?? 0;
+      if (lossPct >= 40 && transcription.text && transcription.confidence !== "baixa") {
+        ulog.child("STT").warn("Fala picotada: acoes reais bloqueadas para esta frase", {
+          audioPerdido: `${lossPct}%`,
+          confOriginal: transcription.confidence,
+        });
+        transcription = { ...transcription, confidence: "baixa" };
       }
 
       meta.transcricao = { ...transcription, audio: undefined };
@@ -488,6 +510,8 @@ wss.on("connection", (ws, req: { socket?: { remoteAddress?: string } } = {}) => 
 
     (info) => {
       activatedAtCapture = isAwake();
+      speechStartAt = Date.now();
+      speechStartFrames = totalFrames;
       vadLog.info("Fala comecou", {
         nivel: info.level,
         limiar: info.start,
@@ -497,15 +521,35 @@ wss.on("connection", (ws, req: { socket?: { remoteAddress?: string } } = {}) => 
     },
 
     (pcm, info) => {
-      const id = enqueue(pcm, activatedAtCapture, info);
+      // Quanto audio chegou desde o inicio da fala, comparado ao tempo
+      // real. Se o firmware/rede perde frames, a fala chega picotada.
+      const wallMs = Date.now() - speechStartAt;
+      const receivedMs = (totalFrames - speechStartFrames) * 20;
+      const lossPct =
+        wallMs >= 1000 ? Math.max(0, Math.min(100, Math.round(100 * (1 - receivedMs / wallMs)))) : 0;
+
+      const id = enqueue(pcm, activatedAtCapture, { ...info, lossPct });
       logger(`#${id} VAD`).info("Frase capturada", {
         duracaoMs: info.durationMs,
+        audioPerdido: lossPct >= 10 ? `${lossPct}%` : undefined,
         falaMs: info.speechMs,
         nivelMedio: info.avgSpeechLevel,
         nivelMax: info.maxLevel,
         ruido: info.noise,
         fim: info.reason,
       });
+
+      if (lossPct >= 20) {
+        vadLog.error(
+          `Fala chegou picotada: ${lossPct}% do audio nao chegou ao servidor (o Whisper vai ouvir outra coisa)`,
+          {
+            tempoRealMs: wallMs,
+            audioRecebidoMs: receivedMs,
+            verificar:
+              "grave o firmware ivone-3 (envio em lotes); veja no Serial 'Lidos/s' (I2S) e 'enviados/s' (rede)",
+          },
+        );
+      }
 
       if (info.avgSpeechLevel < 800) {
         vadLog.warn(
@@ -579,7 +623,7 @@ wss.on("connection", (ws, req: { socket?: { remoteAddress?: string } } = {}) => 
     if (invalidFrames) {
       wsLog.warn("Frames de audio com tamanho errado descartados", {
         quantidade: invalidFrames,
-        esperado: `${FRAME} bytes`,
+        esperado: `multiplo de ${FRAME} bytes (ate ${MAX_FRAMES_PER_MESSAGE} frames)`,
       });
       invalidFrames = 0;
     }
@@ -632,20 +676,24 @@ wss.on("connection", (ws, req: { socket?: { remoteAddress?: string } } = {}) => 
 
     try {
       if (binary) {
-        const b = Buffer.from(data as Buffer);
+        const frames = splitFrames(Buffer.from(data as Buffer));
 
-        if (b.length !== FRAME) {
+        if (!frames) {
           invalidFrames++;
           return;
         }
 
-        framesInWindow++;
         lastFrameAt = now;
-        mic.push(b);
 
-        // Sempre escuta, mesmo processando: o robo nao tem voz
-        // (sem TTS), entao nao ha risco de ouvir a si mesmo.
-        vad.push(b);
+        for (const b of frames) {
+          framesInWindow++;
+          totalFrames++;
+          mic.push(b);
+
+          // Sempre escuta, mesmo processando: o robo nao tem voz
+          // (sem TTS), entao nao ha risco de ouvir a si mesmo.
+          vad.push(b);
+        }
 
         return;
       }

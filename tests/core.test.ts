@@ -428,3 +428,32 @@ test("issue tracker logs only changes", () => {
   assert.equal(t.update([], 62000).resolved.length, 1);
   assert.equal(t.status(), "ok");
 });
+
+// --- Envio em lotes e perda de audio -----------------------------------------
+
+import { splitFrames } from "../src/audio.js";
+
+test("batched messages are split into 640-byte frames", () => {
+  assert.equal(splitFrames(Buffer.alloc(640))?.length, 1);
+  assert.equal(splitFrames(Buffer.alloc(6400))?.length, 10);
+  assert.equal(splitFrames(Buffer.alloc(641)), null);
+  assert.equal(splitFrames(Buffer.alloc(0)), null);
+  assert.equal(splitFrames(Buffer.alloc(640 * 26)), null);
+});
+
+test("mic: tells network loss apart from microphone (I2S) loss", () => {
+  const run = (status: object, serverFps: number) => {
+    const h = new MicHealth();
+    for (const f of repeat(50, () => noiseFrame(80))) h.push(f);
+    h.firmwareStatus(status);
+    return h.evaluate(serverFps).map((i) => i.code);
+  };
+  // O ESP32 captura 50/s mas so 8 chegam: rede (caso do log real).
+  assert.ok(run({ fps: 50, sentFps: 8 }, 8).includes("REDE"));
+  // O proprio I2S entrega pouco.
+  assert.ok(run({ fps: 20 }, 20).includes("I2S_LENTO"));
+  // Fila cheia no ESP32.
+  assert.ok(run({ fps: 50, dropped: 40, queueMax: 50 }, 50).includes("AUDIO_DESCARTADO"));
+  // Tudo certo.
+  assert.deepEqual(run({ fps: 50, sentFps: 50, dropped: 0 }, 50), []);
+});

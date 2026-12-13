@@ -47,6 +47,11 @@ export type FirmwareStatus = {
   uptime?: number;
   reset?: string;
   micReady?: boolean;
+  /** Frames/s enviados ao servidor (firmware ivone-3+). */
+  sentFps?: number;
+  /** Frames descartados na fila do ESP32 (rede nao acompanhou). */
+  dropped?: number;
+  queueMax?: number;
 };
 
 const SAMPLES = FRAME / 2;
@@ -314,7 +319,10 @@ export class MicHealth {
           });
         }
 
-        const periodic = this.periodicInterference();
+        // Com frames faltando, as emendas entre pedacos parecem estalos:
+        // a analise de interferencia so vale com o audio completo.
+        const lossy = framesPerSecond !== undefined && framesPerSecond > 0 && framesPerSecond < 45;
+        const periodic = lossy ? null : this.periodicInterference();
         if (periodic) {
           issues.push({
             code: "INTERFERENCIA",
@@ -330,16 +338,58 @@ export class MicHealth {
       }
     }
 
-    if (framesPerSecond !== undefined && framesPerSecond > 0 && (framesPerSecond < 45 || framesPerSecond > 55)) {
+    const fwFps = fw?.fps;
+    const serverFps = framesPerSecond;
+
+    if (fwFps !== undefined && fwFps > 0 && fwFps < 45) {
+      // O proprio microfone/I2S nao entrega 50 frames/s.
+      issues.push({
+        code: "I2S_LENTO",
+        severity: "falha",
+        message: `O microfone entrega so ${fwFps} de 50 frames/s ao ESP32`,
+        fix:
+          "Problema na leitura do I2S: confira SAMPLE_RATE 16000, fios SCK/WS e se a tarefa de " +
+          "audio esta rodando (Serial: 'Lidos/s').",
+        data: { lidosPorSegundo: fwFps },
+      });
+    } else if (
+      serverFps !== undefined &&
+      serverFps > 0 &&
+      serverFps < 45 &&
+      (fwFps === undefined || fwFps >= 45)
+    ) {
+      const lost = Math.round(100 * (1 - serverFps / 50));
+      issues.push({
+        code: fwFps !== undefined ? "REDE" : "FRAMES",
+        severity: serverFps < 35 ? "falha" : "alerta",
+        message:
+          fwFps !== undefined
+            ? `O ESP32 captura ${fwFps} frames/s, mas so ${serverFps} chegam ao servidor (${lost}% perdido)`
+            : `Recebendo ${serverFps} de 50 frames/s: ${lost}% do audio se perde e a fala chega picotada`,
+        fix:
+          fwFps !== undefined
+            ? "Envio pela rede lento: Wi-Fi fraco/instavel ou PC ocupado. Aproxime o robo do roteador."
+            : "Grave o firmware ivone-3 (captura em tarefa propria + envio em lotes). O firmware " +
+              "antigo enviava 1 frame por vez e a rede nao acompanhava.",
+        data: { recebidosPorSegundo: serverFps, capturadosPorSegundo: fwFps },
+      });
+    } else if (serverFps !== undefined && serverFps > 55) {
       issues.push({
         code: "FRAMES",
-        severity: framesPerSecond < 35 ? "falha" : "alerta",
-        message: `Recebendo ${framesPerSecond} frames/s (esperado 50)`,
-        fix:
-          framesPerSecond < 50
-            ? "Audio sendo perdido: loop do firmware lento (OLED, delays) ou Wi-Fi fraco."
-            : "Firmware enviando rapido demais: taxa de amostragem do I2S errada.",
-        data: { fps: framesPerSecond },
+        severity: "alerta",
+        message: `Recebendo ${serverFps} frames/s (esperado 50)`,
+        fix: "Taxa de amostragem do I2S errada no firmware (deveria ser 16000).",
+        data: { fps: serverFps },
+      });
+    }
+
+    if (fw && (fw.dropped ?? 0) > 0) {
+      issues.push({
+        code: "AUDIO_DESCARTADO",
+        severity: (fw.dropped ?? 0) > 25 ? "falha" : "alerta",
+        message: `O ESP32 descartou ${fw.dropped} frames: a rede nao acompanhou`,
+        fix: "Wi-Fi lento ou servidor travado. Fila maxima: " + (fw.queueMax ?? "?") + " frames.",
+        data: { descartados: fw.dropped, filaMax: fw.queueMax },
       });
     }
 

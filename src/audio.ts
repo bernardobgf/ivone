@@ -4,6 +4,24 @@ export const FRAME_MS = 20;
 
 const INT16_MAX = 32767;
 
+/** Maximo de frames por mensagem (o firmware envia em lotes). */
+export const MAX_FRAMES_PER_MESSAGE = 25;
+
+/**
+ * Divide uma mensagem binaria em frames de 640 bytes. O firmware pode
+ * mandar 1 frame (antigo) ou varios de uma vez (lotes). Devolve null se o
+ * tamanho nao for multiplo de 640.
+ */
+export function splitFrames(message: Buffer): Buffer[] | null {
+  if (!message.length || message.length % FRAME !== 0) return null;
+  const count = message.length / FRAME;
+  if (count > MAX_FRAMES_PER_MESSAGE) return null;
+
+  const frames: Buffer[] = [];
+  for (let i = 0; i < message.length; i += FRAME) frames.push(message.subarray(i, i + FRAME));
+  return frames;
+}
+
 export function rms(b: Buffer): number {
   if (!b.length || b.length % 2 !== 0) {
     return 0;
