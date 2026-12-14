@@ -391,8 +391,26 @@ function youtubeQuery(t: string): string | undefined {
   return q;
 }
 
+// Confusoes comuns do Whisper com comandos curtos (vistas em tests/audio
+// e nos logs): corrigidas so em contexto de comando.
+const MISHEARD: [RegExp, string][] = [
+  [/^((ivone|vone|yvonne|ivoni) )+/, ""], // nome repetido ("Ivone. Ivone. Pausa")
+  [/^(causa|posa|pousa|pause|pauso) (o |a |esse |essa )?(video|filme|serie|musica|episodio)$/, "pausa o $3"],
+  [/^(causa|posa|pousa|pause|pauso)$/, "pausa"],
+  [/^(sob|sobre|sobi|soube)$/, "sobe"],
+  [/^(desse|dece|disse)$/, "desce"],
+  [/^(volte|voltar|volto)$/, "volta"],
+  [/^(okay|oque|o que|oca)$/, "ok"],
+  [/\b(net ?flix|netflis|netflex|net flicks|nefliques|netiflix)\b/g, "netflix"],
+  [/\b(you ?tube|iutubi|iutube|yutube|you tubi)\b/g, "youtube"],
+];
+
+function fixMisheard(t: string): string {
+  return MISHEARD.reduce((acc, [r, to]) => acc.replace(r, to), t).replace(/\s+/g, " ").trim();
+}
+
 export function matchAction(text: string): ActionMatch {
-  const t = words(removeWakeWord(text));
+  const t = fixMisheard(words(removeWakeWord(text)));
   const count = t ? t.split(" ").length : 0;
   const none = (rule: string): ActionMatch => ({ action: "NONE", rule });
 

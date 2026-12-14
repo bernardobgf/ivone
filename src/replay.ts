@@ -32,7 +32,7 @@ process.env.LOG_LEVEL ??= flag("verbose") ? "debug" : "warn";
 process.env.DEBUG_AUDIO = "false";
 
 const { Vad, VAD_DISTANCE_PRESETS, readWav, FRAME } = await import("./audio.js");
-const { transcribeWithFallback } = await import("./ai.js");
+const { transcribeWithFallback, wantsCommandHint, transcribeCommandHint } = await import("./ai.js");
 const { MicHealth } = await import("./mic-health.js");
 type VadSegment = import("./audio.js").VadSegment;
 const { decide, clearSpeech } = await import("./decide.js");
@@ -192,7 +192,7 @@ for (const file of files) {
         cooldownMs: 0,
       });
       if (t.fallback) calls++;
-      const d = decide({
+      let d = decide({
         text: t.text,
         confidence: t.confidence,
         awake,
@@ -200,6 +200,21 @@ for (const file of files) {
         raw: first.raw,
         clearSpeech: cap.vad ? clearSpeech(cap.vad) : true,
       });
+      let hintNote = "";
+      if (wantsCommandHint(t.text, d.kind, cap.vad?.durationMs ?? cap.pcm.length / 32)) {
+        calls++;
+        const hint = await transcribeCommandHint(cap.pcm);
+        hintNote = `    dica de comando: ${hint ? JSON.stringify(hint.text) : "nada"}\n`;
+        if (hint) {
+          d = decide({
+            text: hint.text,
+            confidence: hint.confidence === "baixa" ? "media" : hint.confidence,
+            awake,
+            raw: hint.raw,
+            clearSpeech: cap.vad ? clearSpeech(cap.vad) : true,
+          });
+        }
+      }
       const action = "action" in d ? d.action : "NONE";
       const wake = "wake" in d && d.wake ? ` nome=${d.wake.method}:"${d.wake.heard}"` : "";
 
@@ -209,6 +224,7 @@ for (const file of files) {
             2,
           )}${first.rejected ? ` descartado="${first.rejected}"` : ""}\n` +
           (t.fallback ? `    2a tentativa (${t.model}): ${JSON.stringify(t.raw)} -> so o nome vale\n` : "") +
+          hintNote +
           `    Decisao: ${d.kind}${action !== "NONE" ? ` acao=${action}` : ""}${wake}${
             "reason" in d ? ` motivo="${d.reason}"` : ""
           }`,

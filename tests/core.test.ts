@@ -813,3 +813,30 @@ test("fire tv: 'desliga a TV' asks the TV to power off over HDMI-CEC, then sleep
     ft._setAdbRunner();
   }
 });
+
+test("common Whisper mishearings of short commands are corrected", () => {
+  const cases: [string, string][] = [
+    ["Ivone. Ivone. Causa o vídeo.", "PLAY_PAUSE"],
+    ["Ivone, sob.", "UP"],
+    ["Ivone, desse.", "DOWN"],
+    ["Ivone, okay.", "OK"],
+    ["Ivone, abre o net flix", "NETFLIX"],
+    ["Ivone, sobre o filme", "NONE"],
+    ["Ivone, disse que sim", "NONE"],
+    ["Ivone, o que é isso?", "NONE"],
+  ];
+  for (const [t, a] of cases) assert.equal(matchAction(t).action, a, t);
+});
+
+test("short unknown command after the name gets a second, hinted transcription", async () => {
+  const { wantsCommandHint, COMMAND_HINT_PROMPT, rejectTranscript } = await import("../src/ai.js");
+  assert.equal(wantsCommandHint("Ivone, Flávia.", "conversa", 1500), true);
+  assert.equal(wantsCommandHint("Ivone, sua avó.", "repetir", 1500), true);
+  assert.equal(wantsCommandHint("Ivone, você está muito bonita hoje.", "conversa", 2500), false);
+  assert.equal(wantsCommandHint("Ivone.", "acordar", 800), false);
+  assert.equal(wantsCommandHint("Flávia chegou", "ignorar", 1500), false);
+  assert.equal(wantsCommandHint("Ivone, Flávia.", "conversa", 4000), false);
+  // Na tentativa com dica, "Ivone, sobe." parece eco do prompt: so passa com o eco liberado.
+  assert.notEqual(rejectTranscript("Ivone, sobe.", COMMAND_HINT_PROMPT), null);
+  assert.equal(rejectTranscript("Ivone, sobe.", ""), null);
+});

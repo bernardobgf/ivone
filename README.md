@@ -18,8 +18,21 @@ Ajustes no firmware: `MIC_SHIFT 14` (antes `>> 16`, voz 4x mais baixa), limitado
 ## Desligar a TV (não só a Fire TV)
 "Desliga a TV" manda `KEYCODE_TV_POWER` (pede à TV, pelo HDMI-CEC, que desligue) e depois `KEYCODE_SLEEP` (Fire TV dorme). Cada TV responde diferente: rode `npm run tv -- testar-desligar`, olhe a TV em cada um dos 4 testes e ponha o que funcionou em `TV_POWER_OFF` no `.env`. Precisa do HDMI-CEC ligado na Fire TV **e** na TV (Samsung Anynet+, LG SimpLink, Sony Bravia Sync, Philips EasyLink, TCL T-Link). Se nenhum funcionar, a TV não aceita desligar pelo HDMI: a saída é um LED infravermelho no ESP32.
 
+## Toque (TTP223)
+- **1 toque:** liga/desliga o robô. Desligado: tela apagada e microfone sem enviar nada (o servidor registra "Desligado pelo toque" e não reclama da falta de áudio).
+- **2 toques:** uma cara diferente a cada vez (apaixonada, surpresa, tímida, feliz, curiosa, brava) por 3 s.
+- **Segurar ~1 s:** carinho (cara apaixonada).
+- O pino é lido por interrupção: nenhum toque se perde, mesmo com o robô desenhando a tela. O 1 toque é confirmado 300 ms depois (tempo para o 2º); 2 toques e carinho respondem na hora. Ajustes no topo do `esp32.ino`: `TOUCH_DOUBLE_MS`, `TOUCH_LONG_MS`, `TOUCH_MIN_MS`.
+- Na caixa 3D: sensor colado por dentro da parede (até 2-3 mm, sem ar no meio). Pouco sensível: fita de cobre/alumínio na parede encostando no sensor. Sensível demais: capacitor de 10-30 pF no pad "C" do TTP223.
+- Luz da tela apagando de verdade: ligue o BLK num pino livre (ex.: 20) e ponha `TFT_BL 20`.
+
 ## Ouvir de longe
 `VAD_DISTANCE=longe` (padrão) baixa o limiar de início de fala para metade e usa 2,3× o ruído (antes 3×): a voz a 3-5 m é detectada. Se a TV disparar muitas frases, use `normal` ou `perto`. No firmware, aponte o furo do INMP441 para a sala, longe do ventilador/alto-falante, e com fios curtos.
+
+## Entendimento
+- Comando de uma palavra ("Ivone, sobe") é o que o Whisper mais erra ("sobe" virava "Flávia" ou "sua avó"). Quando o nome é ouvido e o resto (1 a 3 palavras) não vira comando, o áudio é transcrito de novo com os comandos curtos como dica: nas gravações de teste os erros desse tipo foram corrigidos.
+- Confusões comuns são corrigidas antes de entender o comando ("causa o vídeo" → pausa, "sob" → sobe, "net flix" → Netflix, nome repetido).
+- Limite da Groq (10 transcrições/min por modelo): o robô conta os pedidos, troca de modelo na hora quando um bate no limite (antes esperava ~6 s) e não faz a transcrição antecipada quando está perto dele.
 
 ## Resposta rápida
 - Transcrição antecipada: numa pausa de 300 ms o áudio já vai ao Whisper; se a pessoa não voltar a falar, a frase termina 400 ms depois com o resultado pronto (teste: de ~600 ms para ~10 ms entre o fim da frase e a decisão).

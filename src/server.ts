@@ -8,7 +8,7 @@ import { z } from "zod";
 import { env } from "./config.js";
 import { Vad, VAD_DISTANCE_PRESETS, FRAME, FrameJoiner, splitFrames, MAX_FRAMES_PER_MESSAGE } from "./audio.js";
 import { appByKey } from "./apps.js";
-import { react, interpretCommand, transcribe, warmUp, transcribeWithFallback, sttPrompt, fallbackModel, type Transcription } from "./ai.js";
+import { react, interpretCommand, transcribe, warmUp, sttHasRoom, wantsCommandHint, transcribeCommandHint, transcribeWithFallback, sttPrompt, fallbackModel, type Transcription } from "./ai.js";
 import { WAKE_NAME, findWakeWord } from "./personality.js";
 import { decide, clearSpeech, type Decision, type ActionParams } from "./decide.js";
 import type { Reaction } from "./personality.js";
@@ -223,8 +223,14 @@ server.on("upgrade", (req, socket, head) => {
 const event = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("touch"),
-    pressed: z.boolean(),
+    pressed: z.boolean().optional(),
+    // Firmware ivone-5: "tap" (liga/desliga), "double" (cara diferente), "long" (carinho).
+    gesture: z.enum(["tap", "double", "long"]).optional(),
+    face: z.string().max(20).optional(),
   }),
+
+  // Robo ligado/desligado pelo toque.
+  z.object({ type: z.literal("power"), on: z.boolean() }),
 
   z.object({
     type: z.literal("text"),
@@ -296,6 +302,19 @@ wss.on("connection", (ws, req: { socket?: { remoteAddress?: string } } = {}) => 
 
   // Estatisticas de recepcao para o log periodico.
   let framesInWindow = 0;
+  // Ligado/desligado pelo toque no robo.
+  let robotOn = true;
+  const setPower = (on: boolean) => {
+    if (on === robotOn) return;
+    robotOn = on;
+    logger("ROBO").info(on ? "Ligado pelo toque: ouvindo de novo" : "Desligado pelo toque: microfone e tela desligados");
+    vad.reset();
+    speculative = undefined;
+    if (!on) {
+      sleep();
+      clearTimeout(faceTimer);
+    }
+  };
   let totalFrames = 0;
   let speechStartAt = 0;
   let speechStartFrames = 0;
@@ -510,6 +529,23 @@ wss.on("connection", (ws, req: { socket?: { remoteAddress?: string } } = {}) => 
         raw: transcription.raw,
         clearSpeech: clearSpeech(item.vad),
       });
+
+      // "Ivone, <palavra que nao virou comando>": tenta de novo com os
+      // comandos curtos no prompt ("sobe" ouvido como "Flavia").
+      if (Buffer.isBuffer(item.input) && wantsCommandHint(transcription.text, decision.kind, item.vad?.durationMs ?? 9999)) {
+        const hint = await transcribeCommandHint(item.input, ulog.child("STT dica")).catch(() => null);
+        if (hint) {
+          meta.dicaDeComando = { antes: transcription.text, depois: hint.text };
+          transcription = { ...hint, confidence: hint.confidence === "baixa" ? "media" : hint.confidence };
+          decision = decide({
+            text: transcription.text,
+            confidence: transcription.confidence,
+            awake: wasAwake,
+            raw: transcription.raw,
+            clearSpeech: clearSpeech(item.vad),
+          });
+        }
+      }
 
       meta.decisao = decision;
 
@@ -794,6 +830,8 @@ wss.on("connection", (ws, req: { socket?: { remoteAddress?: string } } = {}) => 
   // resultado pronto (ou quase).
   let speculative: { length: number; promise: Promise<Transcription> } | undefined;
   vad.onPause = (pcm) => {
+    // Perto do limite por minuto da Groq: guarda os pedidos para as frases.
+    if (!sttHasRoom()) return;
     const promise = transcribe(pcm, logger("STT").child("antecipada"));
     promise.catch(() => {});
     speculative = { length: pcm.length, promise };
@@ -809,6 +847,11 @@ wss.on("connection", (ws, req: { socket?: { remoteAddress?: string } } = {}) => 
   const meterTimer = setInterval(() => {
     const frames = framesInWindow;
     framesInWindow = 0;
+    // Desligado pelo toque: sem audio de proposito, nada a diagnosticar.
+    if (!robotOn) {
+      vad.meter();
+      return;
+    }
 
     const m = vad.meter();
     const sinceConnect = Date.now() - connectedAt;
@@ -918,6 +961,8 @@ wss.on("connection", (ws, req: { socket?: { remoteAddress?: string } } = {}) => 
 
         lastFrameAt = now;
 
+        if (!robotOn) return;
+
         for (const b of frames) {
           framesInWindow++;
           totalFrames++;
@@ -938,6 +983,8 @@ wss.on("connection", (ws, req: { socket?: { remoteAddress?: string } } = {}) => 
 
         if (e.type === "hello") {
           mic.firmwareHello(st);
+          const on = (e as { on?: unknown }).on;
+          if (typeof on === "boolean") setPower(on);
           micLog.info("Firmware conectado", {
             versao: st.firmware,
             ultimoReinicio: st.reset,
@@ -952,11 +999,15 @@ wss.on("connection", (ws, req: { socket?: { remoteAddress?: string } } = {}) => 
         return;
       }
 
+      if (e.type === "power") {
+        setPower(e.on);
+        return;
+      }
+
       if (e.type === "touch") {
-        wsLog.debug("Toque", { pressionado: e.pressed });
-        if (e.pressed && !busy && !isAwake()) {
-          face("HAPPY", 1800);
-        }
+        wsLog.info(`Toque: ${e.gesture === "double" ? "2 toques" : e.gesture === "long" ? "carinho" : "toque"}`, { cara: e.face });
+        // Firmware antigo (sem gestos): so uma reacao.
+        if (!e.gesture && e.pressed && !busy && !isAwake()) face("HAPPY", 1800);
         return;
       }
 

@@ -7,6 +7,7 @@ import {
   idleReaction,
   normalize,
   findWakeWord,
+  matchAction,
   WAKE_NAME,
   reactionSchema,
   emotions,
@@ -65,6 +66,7 @@ async function request(
   body: () => BodyInit,
   contentType?: string,
   log: Logger = baseLog,
+  retryRateLimit = true,
 ) {
   const MAX_TRIES = 3;
 
@@ -96,7 +98,7 @@ async function request(
       // Tenta de novo em erro de rede, limite (429) ou falha do servidor (5xx).
       // Limite do dia (espera longa): nao adianta tentar de novo agora.
       const daily = status === 429 && error instanceof GroqError && error.retryAfterMs > 60_000;
-      const retryable = !daily && (status === 0 || status === 429 || status >= 500);
+      const retryable = !daily && (status === 0 || (status === 429 && retryRateLimit) || status >= 500);
 
       if (!retryable || attempt >= MAX_TRIES) throw error;
 
@@ -272,22 +274,70 @@ export function confidenceOf(minLogprob: number, maxNoSpeech: number): Confidenc
 const exhaustedUntil = new Map<string, number>();
 const STT_MODELS = ["whisper-large-v3", "whisper-large-v3-turbo"];
 
+// Limite por minuto da Groq (plano gratis: 10 pedidos/min por modelo de
+// voz). Passar disso fazia a frase esperar ~6 s; agora o robo conta os
+// pedidos e usa o outro modelo antes de bater no limite.
+const STT_RPM = Number(process.env.STT_RPM) || 10;
+const sentAt = new Map<string, number[]>();
+
+function usedLastMinute(model: string): number {
+  const now = Date.now();
+  const list = (sentAt.get(model) ?? []).filter((t) => now - t < 60_000);
+  sentAt.set(model, list);
+  return list.length;
+}
+
+function available(model: string, reserve = 0): boolean {
+  return (exhaustedUntil.get(model) ?? 0) <= Date.now() && usedLastMinute(model) < STT_RPM - reserve;
+}
+
 function otherModel(model: string): string | undefined {
   const alt = STT_MODELS.find((m) => m !== model);
-  return alt && (exhaustedUntil.get(alt) ?? 0) <= Date.now() ? alt : undefined;
+  return alt && available(alt) ? alt : undefined;
+}
+
+/**
+ * Comando de uma palavra ("Ivone, sobe") e o que o Whisper mais erra:
+ * "sobe" virava "Flavia" ou "sua avo", "volta" virava "Holder". Com os
+ * comandos curtos no prompt ele acerta (tests/audio: 6 de 6), mas uma lista
+ * fixa no prompt de toda frase fazia o Whisper inventar texto no ruido.
+ * Por isso so e usada numa nova tentativa, quando o nome ja foi ouvido e o
+ * resto (1 a 3 palavras) nao virou comando.
+ */
+export const COMMAND_HINT_PROMPT = ["sobe", "desce", "volta", "pausa", "ok"].map((w) => `${WAKE_NAME}, ${w}.`).join(" ");
+
+export function wantsCommandHint(text: string, kind: string, durationMs: number): boolean {
+  if ((kind !== "conversa" && kind !== "repetir") || durationMs > 3000) return false;
+  const wake = findWakeWord(text);
+  if (!wake) return false;
+  const rest = plainWords(`${text.slice(0, wake.start)} ${text.slice(wake.end)}`);
+  return rest.length >= 1 && rest.length <= 3;
+}
+
+/** Nova transcricao com os comandos curtos no prompt; so vale se virar comando. */
+export async function transcribeCommandHint(pcm: Buffer, log: Logger = baseLog): Promise<Transcription | null> {
+  const model = STT_MODELS.slice().reverse().find((m) => available(m, 1));
+  if (!model) return null;
+  const r = await transcribe(pcm, log, model, { prompt: COMMAND_HINT_PROMPT, allowEcho: true });
+  return r.text && matchAction(r.text).action !== "NONE" ? r : null;
+}
+
+/** Ha folga para um pedido opcional (transcricao antecipada, 2a tentativa)? */
+export function sttHasRoom(model = env.GROQ_STT_MODEL, reserve = 2): boolean {
+  return available(model, reserve);
 }
 
 export async function transcribe(
   pcm: Buffer,
   log: Logger = baseLog,
   requested = env.GROQ_STT_MODEL,
+  opts: { prompt?: string; allowEcho?: boolean; switched?: boolean } = {},
 ): Promise<Transcription> {
   if (!env.GROQ_API_KEY) {
     throw new Error("GROQ_API_KEY ausente: configure no .env para usar audio");
   }
 
-  const model =
-    (exhaustedUntil.get(requested) ?? 0) > Date.now() ? (otherModel(requested) ?? requested) : requested;
+  const model = available(requested) ? requested : (otherModel(requested) ?? requested);
 
   const started = performance.now();
   const empty = (rejected: string, extra: Partial<Transcription> = {}): Transcription => ({
@@ -317,10 +367,11 @@ export async function transcribe(
     ganho: prep.gain,
     nivelFala: Math.round(prep.speechLevel ?? 0),
     pico: prep.peak,
-    prompt: sttPrompt(),
+    prompt: opts.prompt ?? sttPrompt(),
   });
 
-  const prompt = sttPrompt();
+  const prompt = opts.prompt ?? sttPrompt();
+  sentAt.set(model, [...(sentAt.get(model) ?? []), Date.now()]);
 
   let data: WhisperResponse;
   try {
@@ -338,15 +389,25 @@ export async function transcribe(
     },
     undefined,
     log,
+    false,
   )) as WhisperResponse;
   } catch (error) {
-    if (error instanceof GroqError && error.status === 429 && error.retryAfterMs > 60_000) {
-      exhaustedUntil.set(model, Date.now() + error.retryAfterMs);
+    if (error instanceof GroqError && error.status === 429) {
+      const daily = error.retryAfterMs > 60_000;
+      const waitMs = Math.max(error.retryAfterMs, 3000);
+      exhaustedUntil.set(model, Date.now() + waitMs);
       const alt = otherModel(model);
-      log.warn(`Cota diaria do ${model} esgotada${alt ? `: usando ${alt}` : " e nao ha outro modelo"}`, {
-        voltaEm: `${Math.round(error.retryAfterMs / 60_000)} min`,
-      });
-      if (alt) return transcribe(pcm, log, alt);
+      log.warn(
+        `${daily ? "Cota diaria" : "Limite por minuto"} do ${model} atingido${alt ? `: usando ${alt}` : ""}`,
+        { voltaEm: daily ? `${Math.round(waitMs / 60_000)} min` : `${Math.round(waitMs / 1000)} s` },
+      );
+      if (alt && !opts.switched) return transcribe(pcm, log, alt, { ...opts, switched: true });
+      // Sem outro modelo: espera o limite por minuto (curto) e tenta uma vez.
+      if (!daily && waitMs <= 10_000 && !opts.switched) {
+        await new Promise((r) => setTimeout(r, waitMs));
+        exhaustedUntil.delete(model);
+        return transcribe(pcm, log, model, { ...opts, switched: true });
+      }
     }
     throw error;
   }
@@ -376,7 +437,7 @@ export async function transcribe(
     segments.length ? accepted.map((s) => s.text).join(" ") : raw,
   ).slice(0, 2000);
 
-  const reason = rejectTranscript(text, prompt);
+  const reason = rejectTranscript(text, opts.allowEcho ? "" : prompt);
   if (reason) return empty(reason, base);
 
   const minLogprob = accepted.length ? Math.min(...accepted.map((s) => s.logprob)) : 0;
@@ -438,7 +499,7 @@ export async function transcribeWithFallback(
   // Fala curta e clara sem o robo ouvindo: a segunda tentativa provavelmente
   // sera necessaria se o nome nao vier; comeca junto (economiza ~0,5 s).
   const maybeSecond =
-    !!model && model !== env.GROQ_STT_MODEL && !opts.awake && clear && durationMs <= 3000 &&
+    !!model && model !== env.GROQ_STT_MODEL && !opts.awake && clear && durationMs <= 3000 && sttHasRoom(model) &&
     Date.now() - lastFallbackAt >= (opts.cooldownMs ?? 1500);
   const early = maybeSecond ? transcribe(pcm, log.child("2a"), model) : undefined;
   early?.catch(() => {});
