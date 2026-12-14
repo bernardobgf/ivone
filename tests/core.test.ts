@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 
 import { readFileSync, readdirSync } from "node:fs";
 
-import { wav, Vad, FRAME, HighPass, rms, prepareForStt, readWav } from "../src/audio.js";
+import { VAD_DISTANCE_PRESETS, wav, Vad, FRAME, HighPass, rms, prepareForStt, readWav } from "../src/audio.js";
 import {
   localReaction,
   named,
@@ -151,11 +151,16 @@ test("VAD finds exactly one phrase in every recorded test phrase", () => {
   for (const f of files) {
     const pcm = readWav(readFileSync(`${MIC}/${f}`));
     const found: Buffer[] = [];
-    const v = new Vad(150, () => {}, (p) => found.push(p));
+    // Padrao do servidor: modo "longe", 600 ms de silencio.
+    const v = new Vad({ ...VAD_DISTANCE_PRESETS.longe(150), silenceMs: 600 }, () => {}, (p) => found.push(p));
+    const early: Buffer[] = [];
+    v.onPause = (p) => early.push(p);
     for (let i = 0; i + FRAME <= pcm.length; i += FRAME) v.push(pcm.subarray(i, i + FRAME));
     for (let i = 0; i < 60; i++) v.push(Buffer.alloc(FRAME));
 
     assert.equal(found.length, f.startsWith("neg-ruido") ? 0 : 1, f);
+    // A transcricao antecipada usa exatamente o audio final.
+    if (found.length) assert.equal(early.at(-1)?.length, found[0].length, `${f} antecipada`);
   }
 });
 
@@ -747,5 +752,64 @@ test("specific actions: videos, seconds, timer, repeat, time", () => {
     const m = matchAction(t);
     assert.equal(m.action, action, t);
     for (const [k, v] of Object.entries(params ?? {})) assert.equal((m as Record<string, unknown>)[k], v, `${t} ${k}`);
+  }
+});
+
+test("STT switches model when the daily Groq quota is exhausted", async () => {
+  const { transcribe } = await import("../src/ai.js");
+  const realFetch = globalThis.fetch;
+  const models: string[] = [];
+  globalThis.fetch = (async (_url: string, init: { body: FormData }) => {
+    const model = String(init.body.get("model"));
+    models.push(model);
+    if (model === "whisper-large-v3") {
+      return new Response("Rate limit reached ... requests per day (RPD)", { status: 429, headers: { "retry-after": "3600" } });
+    }
+    return Response.json({ text: "Ivone, pausa", segments: [{ text: "Ivone, pausa", avg_logprob: -0.2, no_speech_prob: 0.01, compression_ratio: 1 }] });
+  }) as typeof fetch;
+  try {
+    const pcm = Buffer.alloc(32000);
+    for (let i = 0; i < pcm.length; i += 2) pcm.writeInt16LE(Math.round(3000 * Math.sin(i / 10)), i);
+    const r1 = await transcribe(pcm, undefined, "whisper-large-v3");
+    assert.equal(r1.model, "whisper-large-v3-turbo");
+    const r2 = await transcribe(pcm, undefined, "whisper-large-v3");
+    assert.equal(r2.model, "whisper-large-v3-turbo");
+    // O modelo esgotado foi tentado uma vez so (sem novas tentativas).
+    assert.equal(models.filter((m) => m === "whisper-large-v3").length, 1);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+test("fire tv: 'desliga a TV' asks the TV to power off over HDMI-CEC, then sleeps", async () => {
+  const ft = await import("../src/firestick.js");
+  const keys: string[] = [];
+  let awake = true;
+  ft._setAdbRunner(async (args) => {
+    const cmd = args.join(" ");
+    if (args[0] === "connect") return { stdout: "connected to 192.168.0.5:5555", stderr: "" };
+    if (args.includes("get-state")) return { stdout: "device", stderr: "" };
+    if (cmd.includes("dumpsys power")) return { stdout: `mWakefulness=${awake ? "Awake" : "Asleep"}\n`, stderr: "" };
+    const k = cmd.match(/keyevent ([\d ]+)/);
+    if (k) {
+      keys.push(k[1].trim());
+      if (k[1].includes("223")) awake = false;
+    }
+    return { stdout: "", stderr: "" };
+  });
+  const before = process.env.TV_POWER_OFF;
+  try {
+    delete process.env.TV_POWER_OFF;
+    await ft.execute("POWER_OFF");
+    assert.deepEqual(keys, ["177", "223"]);
+
+    keys.length = 0;
+    process.env.TV_POWER_OFF = "sleep";
+    await ft.execute("POWER_OFF");
+    assert.deepEqual(keys, ["223"]);
+  } finally {
+    if (before === undefined) delete process.env.TV_POWER_OFF;
+    else process.env.TV_POWER_OFF = before;
+    ft._setAdbRunner();
   }
 });

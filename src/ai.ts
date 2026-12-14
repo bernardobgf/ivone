@@ -44,6 +44,22 @@ class GroqError extends Error {
   }
 }
 
+// O Node fecha a conexao com a Groq apos ~4 s parada; abrir outra (TLS)
+// custava ~350 ms em cada frase. warmUp() reabre quando a fala comeca,
+// enquanto a pessoa ainda fala.
+let lastGroqAt = 0;
+
+export function warmUp(): void {
+  if (!env.GROQ_API_KEY || Date.now() - lastGroqAt < 3000) return;
+  lastGroqAt = Date.now();
+  fetch("https://api.groq.com/openai/v1/models", {
+    headers: { Authorization: `Bearer ${env.GROQ_API_KEY}` },
+    signal: AbortSignal.timeout(5000),
+  })
+    .then((r) => r.arrayBuffer())
+    .catch(() => {});
+}
+
 async function request(
   path: string,
   body: () => BodyInit,
@@ -54,6 +70,7 @@ async function request(
 
   for (let attempt = 1; ; attempt++) {
     try {
+      lastGroqAt = Date.now();
       const response = await fetch(`https://api.groq.com/openai/v1/${path}`, {
         method: "POST",
         headers: {
@@ -70,12 +87,16 @@ async function request(
         throw new GroqError(`Groq HTTP ${response.status}: ${detail}`, response.status, retryAfter);
       }
 
-      return await response.json();
+      const json = await response.json();
+      lastGroqAt = Date.now();
+      return json;
     } catch (error) {
       const status = error instanceof GroqError ? error.status : 0;
 
       // Tenta de novo em erro de rede, limite (429) ou falha do servidor (5xx).
-      const retryable = status === 0 || status === 429 || status >= 500;
+      // Limite do dia (espera longa): nao adianta tentar de novo agora.
+      const daily = status === 429 && error instanceof GroqError && error.retryAfterMs > 60_000;
+      const retryable = !daily && (status === 0 || status === 429 || status >= 500);
 
       if (!retryable || attempt >= MAX_TRIES) throw error;
 
@@ -246,14 +267,27 @@ export function confidenceOf(minLogprob: number, maxNoSpeech: number): Confidenc
   return "baixa";
 }
 
+// Cota diaria da Groq e por modelo (2000 pedidos/dia no plano gratis).
+// Quando um modelo esgota, usa o outro ate a cota voltar.
+const exhaustedUntil = new Map<string, number>();
+const STT_MODELS = ["whisper-large-v3", "whisper-large-v3-turbo"];
+
+function otherModel(model: string): string | undefined {
+  const alt = STT_MODELS.find((m) => m !== model);
+  return alt && (exhaustedUntil.get(alt) ?? 0) <= Date.now() ? alt : undefined;
+}
+
 export async function transcribe(
   pcm: Buffer,
   log: Logger = baseLog,
-  model = env.GROQ_STT_MODEL,
+  requested = env.GROQ_STT_MODEL,
 ): Promise<Transcription> {
   if (!env.GROQ_API_KEY) {
     throw new Error("GROQ_API_KEY ausente: configure no .env para usar audio");
   }
+
+  const model =
+    (exhaustedUntil.get(requested) ?? 0) > Date.now() ? (otherModel(requested) ?? requested) : requested;
 
   const started = performance.now();
   const empty = (rejected: string, extra: Partial<Transcription> = {}): Transcription => ({
@@ -288,7 +322,9 @@ export async function transcribe(
 
   const prompt = sttPrompt();
 
-  const data = (await request(
+  let data: WhisperResponse;
+  try {
+    data = (await request(
     "audio/transcriptions",
     () => {
       const form = new FormData();
@@ -303,6 +339,17 @@ export async function transcribe(
     undefined,
     log,
   )) as WhisperResponse;
+  } catch (error) {
+    if (error instanceof GroqError && error.status === 429 && error.retryAfterMs > 60_000) {
+      exhaustedUntil.set(model, Date.now() + error.retryAfterMs);
+      const alt = otherModel(model);
+      log.warn(`Cota diaria do ${model} esgotada${alt ? `: usando ${alt}` : " e nao ha outro modelo"}`, {
+        voltaEm: `${Math.round(error.retryAfterMs / 60_000)} min`,
+      });
+      if (alt) return transcribe(pcm, log, alt);
+    }
+    throw error;
+  }
 
   const raw = (data.text ?? "").trim();
   const segments = (data.segments ?? []).map(judgeSegment);

@@ -11,7 +11,7 @@
 //   npm run tv -- todas               testa teclas seguras e apps
 
 import "dotenv/config";
-import { checkFireTv, execute, explainAdbError, installedCatalog, type ActionParams } from "./firestick.js";
+import { checkFireTv, execute, explainAdbError, installedCatalog, powerOff, powerInfo, fireTvAwake, POWER_OFF_METHODS, type ActionParams, type PowerOffMethod } from "./firestick.js";
 import { actions, matchAction, type Reaction } from "./personality.js";
 
 process.env.LOG_LEVEL ??= "debug";
@@ -51,6 +51,24 @@ if (!s.ok) process.exit(1);
 
 if (arg === "APPS") {
   for (const { app, pkg } of await installedCatalog()) console.log(`  ${app.key.padEnd(14)} ${app.label.padEnd(16)} ${pkg}`);
+  process.exit(0);
+}
+
+// Experimenta cada jeito de desligar e diz qual apagou a TV.
+if (arg === "TESTAR-DESLIGAR") {
+  console.log("Fire TV:", await powerInfo());
+  const wait = (s: number) => new Promise((r) => setTimeout(r, s * 1000));
+  const methods = Object.keys(POWER_OFF_METHODS) as PowerOffMethod[];
+  for (const [i, m] of methods.entries()) {
+    console.log(`\nLigando a TV para o teste ${i + 1}...`);
+    await run("POWER_ON");
+    await wait(10);
+    console.log(`TESTE ${i + 1} (${m}): olhe a TV agora.`);
+    await powerOff(m);
+    await wait(8);
+    console.log(`  Fire TV ${(await fireTvAwake()) === false ? "dormindo" : "acordada"}. A TV desligou? Anote o numero ${i + 1}.`);
+  }
+  console.log(`\nColoque no .env o metodo que desligou a TV, por exemplo TV_POWER_OFF=${methods[1]}\n(${methods.map((m, i) => `${i + 1}=${m}`).join(", ")}). Nenhum funcionou? Veja o README (HDMI-CEC da TV).`);
   process.exit(0);
 }
 

@@ -499,6 +499,59 @@ async function keys(code: number, times = 1): Promise<void> {
   await shell(["input", "keyevent", ...Array<string>(n).fill(String(code))]);
 }
 
+// ---------------------------------------------------------------------------
+// Desligar a TV (nao so a Fire TV)
+// ---------------------------------------------------------------------------
+//
+// KEYCODE_SLEEP so faz a Fire TV dormir; muitas TVs ignoram o aviso de
+// HDMI-CEC que vem junto. KEYCODE_TV_POWER pede pelo HDMI-CEC que a TV
+// desligue (Fire OS 8 / Android 11+). TV_POWER_OFF no .env escolhe o
+// metodo; "npm run tv -- testar-desligar" mostra qual funciona na sua TV.
+
+export const POWER_OFF_METHODS = {
+  sleep: [223], // KEYCODE_SLEEP: so a Fire TV (a TV desliga se aceitar o CEC)
+  tv_power: [177], // KEYCODE_TV_POWER: pede a TV para desligar pelo HDMI-CEC
+  tv_power_sleep: [177, 223], // os dois
+  power: [26], // KEYCODE_POWER
+} as const;
+export type PowerOffMethod = keyof typeof POWER_OFF_METHODS | "auto";
+
+/** A Fire TV esta acordada? undefined se nao der para saber. */
+export async function fireTvAwake(): Promise<boolean | undefined> {
+  const out = await shell(["dumpsys", "power"], 6000, true).catch(() => "");
+  const m = out.match(/mWakefulness=(\w+)/);
+  return m ? m[1] === "Awake" : undefined;
+}
+
+export async function powerOff(method: PowerOffMethod = (process.env.TV_POWER_OFF as PowerOffMethod) || "auto"): Promise<string> {
+  if (method !== "auto" && method in POWER_OFF_METHODS) {
+    for (const code of POWER_OFF_METHODS[method]) {
+      await keys(code);
+      await new Promise((r) => setTimeout(r, 800));
+    }
+    return method;
+  }
+  // auto: pede a TV para desligar pelo HDMI-CEC; se a Fire TV continuar
+  // acordada, faz ela dormir tambem. TV_POWER alterna: so e enviado com a
+  // Fire TV acordada (a TV deve estar ligada).
+  if ((await fireTvAwake()) !== false) await keys(POWER_OFF_METHODS.tv_power[0]);
+  await new Promise((r) => setTimeout(r, 1500));
+  if ((await fireTvAwake()) !== false) await keys(KEYS.POWER_OFF);
+  return "auto";
+}
+
+/** Informacoes da Fire TV que dizem se ela consegue desligar a TV. */
+export async function powerInfo(): Promise<Record<string, string>> {
+  const get = async (args: string[]) => (await shell(args, 6000, true).catch(() => "")).trim().split(/\r?\n/)[0] ?? "";
+  return {
+    android: await get(["getprop", "ro.build.version.release"]),
+    fireOs: await get(["getprop", "ro.build.version.name"]),
+    hdmiCec: await get(["settings", "get", "global", "hdmi_control_enabled"]),
+    desligarTvJunto: await get(["getprop", "persist.sys.hdmi.send_standby_on_sleep"]),
+    cecCmd: (await shell(["cmd", "hdmi_control", "help"], 6000, true).catch(() => "")).includes("onetouchplay") ? "sim" : "nao",
+  };
+}
+
 export async function execute(action: Reaction["action"], params: ActionParams = {}): Promise<ExecuteResult> {
   switch (action) {
     case "NONE":
@@ -526,6 +579,9 @@ export async function execute(action: Reaction["action"], params: ActionParams =
       if (/error|exception/i.test(out)) await launchPackage(pkg);
       return { detail: video ? video.title : `busca "${params.query}"` };
     }
+
+    case "POWER_OFF":
+      return { detail: await powerOff() };
 
     case "POWER_ON":
       await keys(KEYS.POWER_ON);

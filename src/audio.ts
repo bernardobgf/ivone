@@ -367,6 +367,14 @@ export type VadMeter = {
  *   pois a fala tem pausas naturais entre silabas;
  * - histerese entre limiar de inicio e de continuacao.
  */
+// Distancia de quem fala. "longe": limiar menor (voz a 3-5 m), mais
+// sensivel a ruido; "perto": como antes (fala a ~1 m, ignora mais a TV).
+export const VAD_DISTANCE_PRESETS = {
+  perto: (t: number) => ({ threshold: t, startRatio: 3, endRatio: 2.5 }),
+  normal: (t: number) => ({ threshold: t * 0.75, startRatio: 2.7, endRatio: 2.2 }),
+  longe: (t: number) => ({ threshold: t * 0.5, startRatio: 2.3, endRatio: 1.8 }),
+} as const;
+
 export class Vad {
   private readonly filter = new HighPass();
 
@@ -393,7 +401,7 @@ export class Vad {
   private readonly WINDOW_FRAMES = 10; // janela de 200 ms
   private readonly START_FRAMES = 5; // 100 ms altos dentro da janela
   private readonly MIN_SPEECH_FRAMES = 10; // 200 ms de fala real
-  private readonly KEEP_TAIL_FRAMES = 15; // 300 ms de silencio no fim
+  private readonly KEEP_TAIL_FRAMES = 12; // 240 ms de silencio no fim
   private readonly SETTLE_FRAMES = 5; // filtro assentando
   private readonly CALIBRATION_FRAMES = 25; // 500 ms
 
@@ -417,8 +425,8 @@ export class Vad {
     this.threshold = o.threshold;
     this.startRatio = o.startRatio ?? 3;
     this.endRatio = o.endRatio ?? 2.5;
-    this.silenceFrames = Math.round((o.silenceMs ?? 700) / FRAME_MS);
-    this.pauseFrames = Math.round((o.pauseMs ?? 300) / FRAME_MS);
+    this.silenceFrames = Math.round((o.silenceMs ?? 600) / FRAME_MS);
+    this.pauseFrames = Math.round((o.pauseMs ?? 240) / FRAME_MS);
     this.maxFrames = Math.round((o.maxMs ?? 12000) / FRAME_MS);
   }
 

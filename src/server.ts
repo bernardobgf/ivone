@@ -6,10 +6,10 @@ import { WebSocketServer, WebSocket } from "ws";
 import { z } from "zod";
 
 import { env } from "./config.js";
-import { Vad, FRAME, FrameJoiner, splitFrames, MAX_FRAMES_PER_MESSAGE } from "./audio.js";
+import { Vad, VAD_DISTANCE_PRESETS, FRAME, FrameJoiner, splitFrames, MAX_FRAMES_PER_MESSAGE } from "./audio.js";
 import { appByKey } from "./apps.js";
-import { react, interpretCommand, transcribe, transcribeWithFallback, sttPrompt, fallbackModel, type Transcription } from "./ai.js";
-import { WAKE_NAME } from "./personality.js";
+import { react, interpretCommand, transcribe, warmUp, transcribeWithFallback, sttPrompt, fallbackModel, type Transcription } from "./ai.js";
+import { WAKE_NAME, findWakeWord } from "./personality.js";
 import { decide, clearSpeech, type Decision, type ActionParams } from "./decide.js";
 import type { Reaction } from "./personality.js";
 import { execute, explainAdbError, startFireTvMonitor, fireTvStatus } from "./firestick.js";
@@ -711,12 +711,14 @@ wss.on("connection", (ws, req: { socket?: { remoteAddress?: string } } = {}) => 
 
   const vad = new Vad(
     {
-      threshold: env.VAD_THRESHOLD,
+      ...VAD_DISTANCE_PRESETS[env.VAD_DISTANCE](env.VAD_THRESHOLD),
       silenceMs: env.VAD_SILENCE_MS,
+      pauseMs: 240,
     },
 
     (info) => {
       speculative = undefined;
+      warmUp();
       activatedAtCapture = isAwake();
       speechStartAt = Date.now();
       speechStartFrames = totalFrames;
@@ -795,6 +797,12 @@ wss.on("connection", (ws, req: { socket?: { remoteAddress?: string } } = {}) => 
     const promise = transcribe(pcm, logger("STT").child("antecipada"));
     promise.catch(() => {});
     speculative = { length: pcm.length, promise };
+    // Nome ouvido: o rosto "ouvindo" aparece ja, antes do fim da frase.
+    promise
+      .then((r) => {
+        if (!isAwake() && !busy && r.text && findWakeWord(r.text)) face("LISTENING");
+      })
+      .catch(() => {});
   };
 
   // Log periodico: o firmware esta mandando audio? Em que nivel?

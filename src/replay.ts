@@ -31,7 +31,7 @@ process.env.LOG_LEVEL ??= flag("verbose") ? "debug" : "warn";
 // Replay nunca grava em debug/.
 process.env.DEBUG_AUDIO = "false";
 
-const { Vad, readWav, FRAME } = await import("./audio.js");
+const { Vad, VAD_DISTANCE_PRESETS, readWav, FRAME } = await import("./audio.js");
 const { transcribeWithFallback } = await import("./ai.js");
 const { MicHealth } = await import("./mic-health.js");
 type VadSegment = import("./audio.js").VadSegment;
@@ -91,7 +91,7 @@ type Capture = { pcm: Buffer; info: string; vad?: VadSegment };
 function captures(pcm: Buffer): Capture[] {
   const found: Capture[] = [];
   const vad = new Vad(
-    { threshold: env.VAD_THRESHOLD, silenceMs: env.VAD_SILENCE_MS },
+    { ...VAD_DISTANCE_PRESETS[env.VAD_DISTANCE](env.VAD_THRESHOLD), silenceMs: env.VAD_SILENCE_MS },
     () => {},
     (p, i) =>
       found.push({
