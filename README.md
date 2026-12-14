@@ -9,11 +9,16 @@ node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
 Substitua ROBOT_TOKEN pelo resultado. Opcional: GROQ_API_KEY em https://console.groq.com/keys. Execute `npm run dev`; em outro terminal `npm run simulate`. Digite `Ivone, você está bonita hoje` ou `/touch`. Sem chave, o simulador usa regras locais; áudio real exige Groq. `npm test`, `npm run typecheck`, `npm run build`.
 
 ## Protocolo firmware
-Firmware em `esp32/esp32.ino` (ESP32 + INMP441 + OLED). Conectar a ws://IP_DO_PC:3000/robot com cabeçalho Authorization: Bearer TOKEN. Se o robô reconectar com uma conexão antiga ainda aberta, o servidor encerra a antiga. Enviar continuamente áudio binário PCM signed 16-bit little endian, mono 16 kHz, em mensagens de 640 bytes (1 frame de 20 ms) ou múltiplos de 640 (lotes de até 25 frames). O firmware `ivone-3` captura o microfone numa tarefa FreeRTOS própria e envia lotes de até 10 frames: com 1 mensagem por frame a rede não acompanhava e só 7–8 de 50 frames/s chegavam, deixando a fala picotada. Não enviar WAV nem JSON base64. Touch independente: {"type":"touch","pressed":true}. Recebe {"type":"face","emotion":"SHY","durationMs":3500}, reaction (emotion/action/reply) e error.
+Firmware em `esp32/esp32.ino` (`ivone-4`: ESP32-C3 SuperMini + INMP441 + TFT ST7789 1.54" 240×240 com rosto rosa + toque TTP223; pinos no topo do arquivo; Arduino IDE: "USB CDC On Boot: Enabled", "Partition Scheme: Huge APP"; bibliotecas Adafruit ST7735 and ST7789, Adafruit GFX, WebSockets, ArduinoJson). Conectar a ws://IP_DO_PC:3000/robot com cabeçalho Authorization: Bearer TOKEN. Se o robô reconectar com uma conexão antiga ainda aberta, o servidor encerra a antiga. Enviar continuamente áudio binário PCM signed 16-bit little endian, mono 16 kHz, em mensagens de 640 bytes (1 frame de 20 ms) ou múltiplos de 640 (lotes de até 25 frames). O firmware `ivone-3` captura o microfone numa tarefa FreeRTOS própria e envia lotes de até 10 frames: com 1 mensagem por frame a rede não acompanhava e só 7–8 de 50 frames/s chegavam, deixando a fala picotada. Não enviar WAV nem JSON base64. Touch independente: {"type":"touch","pressed":true}. Recebe {"type":"face","emotion":"SHY","durationMs":3500}, reaction (emotion/action/reply) e error.
 
 Diagnóstico (opcional, já no firmware): ao conectar envia `{"type":"hello","firmware":"ivone-2","reset":"brownout|poweron|...","micReady":true,"micShift":14,"rssi":-60}` e a cada 5 s `{"type":"status","fps":50,"sentFps":50,"dropped":0,"queueMax":3,"rms":..,"peak":..,"clipped":..,"rawZero":0,"rawStuck":0,"rawDc":..,"i2sErrors":0,"loopMaxMs":..,"sendFail":0,"rssi":..,"heap":..,"uptime":..,"micReady":true}`.
 
 Ajustes no firmware: `MIC_SHIFT 14` (antes `>> 16`, voz 4x mais baixa), limitador suave, `WiFi.setSleep(false)` (o modo economia gera picos de corrente periódicos), reinício automático do I2S se só chegarem zeros por 3 s, e motivo do último reinício (brownout) no Serial.
+
+## Resposta rápida
+- Transcrição antecipada: numa pausa de 300 ms o áudio já vai ao Whisper; se a pessoa não voltar a falar, a frase termina 400 ms depois com o resultado pronto (teste: de ~600 ms para ~10 ms entre o fim da frase e a decisão).
+- A segunda tentativa (outro modelo) começa junto com a primeira quando pode ser necessária.
+- A reação aparece no robô antes do comando chegar à TV; se a TV falhar, o robô corrige para triste.
 
 ## Escuta
 Palavra de ativação: **Ivone**, no início ("Ivone, abre o YouTube", "Oi Ivone…", "E aí, Ivone…") ou no fim ("Abre o YouTube, Ivone"). Dizer só "Ivone" deixa o robô ouvindo por 8 s, e aí pode falar sem o nome.
@@ -84,10 +89,20 @@ O servidor conecta sozinho, confere a TV a cada minuto (loga só mudanças), rec
 
 | Ação | Exemplos |
 |---|---|
-| NETFLIX / YOUTUBE | "Ivone, abre o Netflix", "coloca o YouTube" |
-| POWER_ON / POWER_OFF | "liga a TV", "desliga a televisão" (HDMI-CEC) |
-| VOLUME_UP / VOLUME_DOWN / MUTE | "aumenta o volume", "abaixa o som", "tira o som" |
-| PLAY_PAUSE, HOME, BACK, UP/DOWN/LEFT/RIGHT, OK | "pausa", "tela inicial", "volta", "pra cima", "ok" |
+| Apps (NETFLIX, YOUTUBE, OPEN_APP) | "abre o Netflix", "coloca a Disney", "Globoplay", "abre o Prime Video", "abre o app do Telecine". Catálogo em `src/apps.ts` (Netflix, YouTube, YouTube Kids, Prime Video, Disney+, Max, Globoplay, Paramount+, Apple TV, Spotify, Deezer, Amazon Music, Twitch, Pluto TV, Crunchyroll, Tubi, Plex, Kodi, VLC, Mubi, Claro TV+, Telecine, navegador, loja, configurações); outros apps instalados são achados pelo nome do pacote |
+| YOUTUBE_SEARCH | "procura receita de bolo no YouTube" (tela de busca); "toca o vídeo do gato caindo", "coloca a música Evidências" (toca o primeiro vídeo direto com `YOUTUBE_API_KEY`; sem chave abre a busca) |
+| REWIND / FAST_FORWARD | "volta 30 segundos", "avança 2 minutos" (toques de 10 s) |
+| SLEEP_TIMER / CANCEL_TIMER | "desliga a TV em 30 minutos", "daqui a uma hora e meia", "cancela o timer" |
+| REPEAT | "de novo", "mais" (repete o último comando de TV) |
+| TIME / DATE | "que horas são?", "que dia é hoje?" (resposta na tela do robô) |
+| POWER_ON / POWER_OFF | "liga a TV", "desliga a televisão": acorda/adormece a Fire TV e liga/desliga a TV pelo HDMI-CEC (ative "Controle de dispositivos HDMI CEC" na Fire TV; `npm run tv -- status` mostra se está ligado) |
+| VOLUME_UP / VOLUME_DOWN / MUTE | "aumenta o volume 3 vezes", "tá muito alto", "tira o som" |
+| Mídia | "pausa", "próximo episódio", "avança", "volta um pouco", "liga a legenda" |
+| Navegação | "tela inicial", "volta", "menu", "desce três vezes", "ok", "canal +" |
+
+Frases fora das regras ("dá uma segurada no filme", "bota aquele app de anime") são interpretadas pela IA (~0,4 s) e só viram ação com certeza alta. Depois de um comando o robô continua ouvindo 10 s sem precisar do nome ("mais alto", "de novo"). Nome ouvido aproximado no começo da frase com confiança média agora executa (antes pedia para repetir).
+
+Velocidade: um `adb shell` fica aberto e recebe as teclas direto (sem abrir um processo por comando), a conexão é mantida a cada 20 s, a activity de cada app é resolvida uma vez e aberta com `am start -n`, e repetições vão numa única chamada (`input keyevent 24 24 24`).
 
 Ações limitadas a essa lista, nome obrigatório; reconhecimento de nome não é autenticação de voz. Não usar para ações sensíveis. Desabilitar ADB quando não utilizado.
 

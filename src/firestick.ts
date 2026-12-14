@@ -1,24 +1,25 @@
-// Controle da Fire TV pelo ADB (Wi-Fi).
+// Controle da Fire TV pelo ADB (Wi-Fi), como um controle remoto.
 //
-// Antes: cada comando chamava `adb -s IP shell ...` sem nunca fazer
-// `adb connect`, entao so funcionava se alguem tivesse conectado na mao;
-// erros como "device offline" ou app que nao abriu passavam em silencio.
-//
-// Agora:
-// - conecta sozinho (e reconecta se a TV reiniciar ou o Wi-Fi cair);
-// - traduz os erros do ADB em causa + como resolver;
-// - abre apps procurando o pacote instalado e a categoria certa da Fire TV
-//   (LEANBACK_LAUNCHER), acorda a TV antes e confere se o app abriu;
-// - comandos em fila (um por vez), com nova tentativa apos reconectar.
+// - Conecta sozinho e reconecta se a TV reiniciar ou o Wi-Fi cair.
+// - Um "adb shell" fica aberto: cada tecla e enviada direto por ele, sem
+//   abrir um processo novo (bem mais rapido que um adb por comando).
+// - Abre qualquer app do catalogo (src/apps.ts) ou instalado, pela
+//   activity certa da Fire TV (resolvida uma vez e guardada).
+// - Liga/desliga a TV pelo HDMI-CEC (o mesmo caminho do controle da Fire TV).
+// - Erros viram causa + solucao.
 
-import { execFile } from "node:child_process";
+import { execFile, spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { env } from "./config.js";
 import { logger } from "./log.js";
-import type { Reaction } from "./personality.js";
+import { APPS as CATALOG, appByKey, type AppEntry } from "./apps.js";
+import { findVideo } from "./youtube.js";
+import { normalize, levenshtein, type Reaction } from "./personality.js";
 
 const log = logger("FIRE TV");
 
 export type TvAction = Exclude<Reaction["action"], "NONE">;
+
+export type ActionParams = { app?: string; count?: number; query?: string; play?: boolean; minutes?: number };
 
 const KEYS: Record<string, number> = {
   HOME: 3,
@@ -32,19 +33,17 @@ const KEYS: Record<string, number> = {
   VOLUME_UP: 24,
   VOLUME_DOWN: 25,
   MUTE: 164,
-  POWER_ON: 224, // KEYCODE_WAKEUP: liga a TV pelo HDMI-CEC
-  POWER_OFF: 223, // KEYCODE_SLEEP
-};
-
-/** Pacotes conhecidos de cada app (o primeiro instalado e usado). */
-const APPS: Record<"NETFLIX" | "YOUTUBE", string[]> = {
-  NETFLIX: ["com.netflix.ninja", "com.netflix.mediaclient"],
-  YOUTUBE: [
-    "com.amazon.firetv.youtube",
-    "com.google.android.youtube.tv",
-    "com.amazon.firetv.youtube.tv",
-    "com.google.android.youtube.tvkids",
-  ],
+  MENU: 82,
+  SEARCH: 84,
+  NEXT: 87,
+  PREVIOUS: 88,
+  REWIND: 89,
+  FAST_FORWARD: 90,
+  CHANNEL_UP: 166,
+  CHANNEL_DOWN: 167,
+  CAPTIONS: 175,
+  POWER_ON: 224, // KEYCODE_WAKEUP: acorda a Fire TV e liga a TV (HDMI-CEC)
+  POWER_OFF: 223, // KEYCODE_SLEEP: Fire TV dorme e desliga a TV (HDMI-CEC)
 };
 
 export function fireTvEnabled(): boolean {
@@ -72,6 +71,9 @@ export function _setAdbRunner(fn?: AdbRunner): void {
   runner = fn ?? adbExec;
   connectedAt = 0;
   packagesCache = undefined;
+  components.clear();
+  persistent?.close();
+  persistent = undefined;
 }
 
 function adbRaw(args: string[], timeout = 8000): Promise<AdbResult> {
@@ -215,22 +217,134 @@ export async function ensureConnected(force = false): Promise<string> {
   return address;
 }
 
-/** Roda um comando na TV, reconectando e tentando de novo uma vez. */
+// ---------------------------------------------------------------------------
+// Shell persistente
+// ---------------------------------------------------------------------------
+
+type ShellResult = { out: string; code: number };
+
+/** Um "adb shell" aberto; comandos em fila, fim marcado por um eco. */
+class PersistentShell {
+  private proc?: ChildProcessWithoutNullStreams;
+  private buf = "";
+  private seq = 0;
+  private chain: Promise<unknown> = Promise.resolve();
+  private waiting?: {
+    tag: string;
+    resolve: (r: ShellResult) => void;
+    reject: (e: Error) => void;
+    timer: NodeJS.Timeout;
+  };
+
+  constructor(readonly address: string) {}
+
+  private fail(error: Error) {
+    const w = this.waiting;
+    this.waiting = undefined;
+    if (w) {
+      clearTimeout(w.timer);
+      w.reject(Object.assign(error, { stdout: this.buf }));
+    }
+    this.buf = "";
+  }
+
+  private start() {
+    const p = spawn(env.ADB_PATH, ["-s", this.address, "shell"], { windowsHide: true });
+    p.stdout.setEncoding("utf8");
+    p.stderr.setEncoding("utf8");
+    const onData = (d: string) => {
+      this.buf += d;
+      this.check();
+    };
+    p.stdout.on("data", onData);
+    p.stderr.on("data", onData);
+    p.on("error", (e) => {
+      this.proc = undefined;
+      this.fail(e);
+    });
+    p.on("exit", () => {
+      this.proc = undefined;
+      this.fail(new Error(`adb shell encerrado: ${this.buf.trim().slice(0, 200)}`));
+    });
+    this.proc = p;
+  }
+
+  private check() {
+    const w = this.waiting;
+    if (!w) return;
+    const i = this.buf.indexOf(w.tag);
+    if (i < 0) return;
+    const m = this.buf.slice(i + w.tag.length).match(/^ (\d+)\r?\n/);
+    if (!m) return;
+    const out = this.buf.slice(0, i);
+    this.buf = this.buf.slice(i + w.tag.length + m[0].length);
+    this.waiting = undefined;
+    clearTimeout(w.timer);
+    w.resolve({ out, code: Number(m[1]) });
+  }
+
+  run(cmd: string, timeout: number): Promise<ShellResult> {
+    const next = this.chain.then(
+      () =>
+        new Promise<ShellResult>((resolve, reject) => {
+          if (!this.proc || this.proc.exitCode !== null) this.start();
+          const tag = `__IVONE_${++this.seq}__`;
+          const timer = setTimeout(() => {
+            this.waiting = undefined;
+            this.proc?.kill();
+            reject(Object.assign(new Error(`timed out: ${cmd}`), { killed: true }));
+          }, timeout);
+          this.waiting = { tag, resolve, reject, timer };
+          this.buf = "";
+          this.proc!.stdin.write(`${cmd} 2>&1; echo "${tag} $?"\n`);
+        }),
+    );
+    this.chain = next.catch(() => {});
+    return next;
+  }
+
+  close() {
+    this.proc?.kill();
+    this.proc = undefined;
+  }
+}
+
+let persistent: PersistentShell | undefined;
+
+/** Aspas simples para o sh da TV. */
+function quote(arg: string): string {
+  return /^[\w.:/=,@%+-]+$/.test(arg) ? arg : `'${arg.replace(/'/g, `'\\''`)}'`;
+}
+
+/**
+ * Roda um comando na TV, reconectando e tentando de novo uma vez.
+ * tolerant: um comando que rodou mas saiu com erro devolve a saida.
+ */
 async function shell(args: string[], timeout = 8000, tolerant = false): Promise<string> {
   for (let attempt = 0; ; attempt++) {
     const address = await ensureConnected(attempt > 0);
     try {
+      if (runner === adbExec) {
+        if (!persistent || persistent.address !== address) {
+          persistent?.close();
+          persistent = new PersistentShell(address);
+        }
+        const r = await persistent.run(args.map(quote).join(" "), timeout);
+        if (r.code !== 0 && !tolerant) {
+          throw Object.assign(new Error(`exit ${r.code}`), { stdout: r.out, stderr: "" });
+        }
+        return r.out;
+      }
       const { stdout, stderr } = await adbRaw(["-s", address, "shell", ...args], timeout);
       return `${stdout}${stderr}`;
     } catch (error) {
       const err = explainAdbError(error, address);
-      // Comando rodou na TV mas saiu com erro (ex.: monkey sem activity):
-      // devolve a saida para quem chamou decidir.
       if (tolerant && err.code === "ERRO") {
         const e = error as Partial<AdbResult>;
         return `${e.stdout ?? ""}${e.stderr ?? ""}` || "error";
       }
       connectedAt = 0;
+      persistent?.close();
       if (attempt === 0 && ["DESCONECTADA", "OFFLINE", "SEM_RESPOSTA", "ERRO"].includes(err.code)) {
         log.debug("Comando falhou, reconectando", { motivo: err.message });
         continue;
@@ -245,6 +359,7 @@ async function shell(args: string[], timeout = 8000, tolerant = false): Promise<
 // ---------------------------------------------------------------------------
 
 let packagesCache: { at: number; list: Set<string> } | undefined;
+const components = new Map<string, string>();
 
 async function installedPackages(): Promise<Set<string>> {
   if (packagesCache && Date.now() - packagesCache.at < 10 * 60_000) return packagesCache.list;
@@ -259,39 +374,73 @@ async function installedPackages(): Promise<Set<string>> {
   return list;
 }
 
-export async function findApp(app: "NETFLIX" | "YOUTUBE"): Promise<string | null> {
+export async function findApp(key: string): Promise<string | null> {
+  const app = appByKey(key);
+  if (!app) return null;
   const list = await installedPackages();
-  return APPS[app].find((p) => list.has(p)) ?? null;
+  return app.packages.find((p) => list.has(p)) ?? null;
 }
 
-async function launch(app: "NETFLIX" | "YOUTUBE"): Promise<string> {
-  const pkg = await findApp(app);
-  if (!pkg) {
-    throw new FireTvError(
-      `${app === "NETFLIX" ? "Netflix" : "YouTube"} nao esta instalado na Fire TV`,
-      `Instale o app na Fire TV. Pacotes procurados: ${APPS[app].join(", ")}`,
-      "SEM_APP",
+/** Apps do catalogo instalados na TV. */
+export async function installedCatalog(): Promise<{ app: AppEntry; pkg: string }[]> {
+  const list = await installedPackages();
+  return CATALOG.flatMap((app) => {
+    const pkg = app.packages.find((p) => list.has(p));
+    return pkg ? [{ app, pkg }] : [];
+  });
+}
+
+/** App fora do catalogo: compara o nome falado com os pacotes instalados. */
+export async function findInstalledByName(name: string): Promise<string | null> {
+  const spoken = normalize(name).replace(/[^a-z0-9]/g, "");
+  if (spoken.length < 3) return null;
+  const list = await installedPackages();
+  let best: { pkg: string; score: number } | null = null;
+  for (const pkg of list) {
+    if (/^(android|com\.android|com\.google\.android\.(gms|gsf)|com\.amazon\.(device|tv\.(?!settings)|platform|ods|kso|dcp|logan))/.test(pkg)) continue;
+    for (const part of pkg.split(".").slice(1)) {
+      const p = part.toLowerCase();
+      const score = p === spoken ? 0 : p.includes(spoken) || spoken.includes(p) && p.length >= 4 ? 1 : levenshtein(p, spoken);
+      if (score <= Math.max(1, Math.floor(spoken.length / 4)) && (!best || score < best.score)) {
+        best = { pkg, score };
+      }
+    }
+  }
+  return best?.pkg ?? null;
+}
+
+async function component(pkg: string): Promise<string | null> {
+  const cached = components.get(pkg);
+  if (cached) return cached;
+  for (const category of ["android.intent.category.LEANBACK_LAUNCHER", "android.intent.category.LAUNCHER"]) {
+    const out = await shell(
+      ["cmd", "package", "resolve-activity", "--brief", "-a", "android.intent.action.MAIN", "-c", category, pkg],
+      8000,
+      true,
     );
+    const line = out.trim().split(/\r?\n/).pop() ?? "";
+    if (/^[\w.]+\/[\w.$]+$/.test(line)) {
+      components.set(pkg, line);
+      return line;
+    }
+  }
+  return null;
+}
+
+/** Abre um pacote: activity resolvida (rapido) ou monkey (reserva). */
+async function launchPackage(pkg: string): Promise<void> {
+  const comp = await component(pkg);
+  if (comp) {
+    const out = await shell(["am", "start", "-n", comp], 8000, true);
+    if (!/error|exception|does not exist/i.test(out)) return;
+    components.delete(pkg);
   }
 
-  // Na Fire TV os apps declaram LEANBACK_LAUNCHER; o antigo "-c LAUNCHER"
+  // Na Fire TV os apps declaram LEANBACK_LAUNCHER; "-c LAUNCHER" sozinho
   // podia responder "No activities found" sem abrir nada.
   for (const category of ["android.intent.category.LEANBACK_LAUNCHER", "android.intent.category.LAUNCHER"]) {
     const out = await shell(["monkey", "-p", pkg, "-c", category, "1"], 8000, true);
-    if (!/no activities found|monkey aborted|error/i.test(out)) return pkg;
-    log.debug("monkey nao abriu", { pacote: pkg, categoria: category, saida: out.trim().slice(0, 120) });
-  }
-
-  // Ultimo recurso: descobrir a activity e abrir com "am start".
-  const resolved = (
-    await shell(["cmd", "package", "resolve-activity", "--brief", pkg], 8000, true).catch(() => "")
-  )
-    .trim()
-    .split(/\r?\n/)
-    .pop();
-  if (resolved && resolved.includes("/")) {
-    const out = await shell(["am", "start", "-n", resolved], 8000, true);
-    if (!/error/i.test(out)) return pkg;
+    if (!/no activities found|monkey aborted|error/i.test(out)) return;
   }
 
   throw new FireTvError(
@@ -301,51 +450,96 @@ async function launch(app: "NETFLIX" | "YOUTUBE"): Promise<string> {
   );
 }
 
-/** Confere se o app ficou em primeiro plano (so para o log). */
-async function foreground(): Promise<string> {
-  const out = await shell(["dumpsys", "window"], 6000).catch(() => "");
-  const line = out.split(/\r?\n/).find((l) => /mCurrentFocus|mFocusedApp/.test(l)) ?? "";
-  return line.trim();
+async function openApp(keyOrName: string): Promise<string> {
+  const entry = appByKey(keyOrName);
+
+  if (entry?.intent) {
+    await shell(["am", "start", "-a", entry.intent], 8000, true);
+    return entry.label;
+  }
+
+  const pkg = entry ? await findApp(entry.key) : await findInstalledByName(keyOrName);
+  if (!pkg) {
+    throw new FireTvError(
+      `${entry?.label ?? `"${keyOrName}"`} nao esta instalado na Fire TV`,
+      entry
+        ? `Instale o app na Fire TV (pacotes procurados: ${entry.packages.join(", ")}).`
+        : "Veja os apps instalados com `npm run tv -- apps`.",
+      "SEM_APP",
+    );
+  }
+
+  await launchPackage(pkg);
+  verifyLater(pkg);
+  return entry?.label ?? pkg;
+}
+
+/** Confere em segundo plano se o app ficou na tela (so para o log). */
+function verifyLater(pkg: string) {
+  setTimeout(() => {
+    void shell(["dumpsys", "window"], 6000, true)
+      .then((out) => {
+        const focus = out.split(/\r?\n/).find((l) => /mCurrentFocus|mFocusedApp/.test(l))?.trim() ?? "";
+        if (focus && !focus.includes(pkg)) {
+          log.warn("App pedido, mas outra tela esta na frente", { pacote: pkg, frente: focus.slice(0, 160) });
+        }
+      })
+      .catch(() => {});
+  }, 2000).unref();
 }
 
 // ---------------------------------------------------------------------------
 // Execucao
 // ---------------------------------------------------------------------------
 
-let chain: Promise<unknown> = Promise.resolve();
+export type ExecuteResult = { detail?: string };
 
-/** Um comando por vez: a TV nao recebe teclas fora de ordem. */
-function queued<T>(fn: () => Promise<T>): Promise<T> {
-  const next = chain.then(fn, fn);
-  chain = next.catch(() => {});
-  return next;
+async function keys(code: number, times = 1): Promise<void> {
+  const n = Math.min(20, Math.max(1, times));
+  await shell(["input", "keyevent", ...Array<string>(n).fill(String(code))]);
 }
 
-export type ExecuteResult = { detail?: string; verified?: boolean };
+export async function execute(action: Reaction["action"], params: ActionParams = {}): Promise<ExecuteResult> {
+  switch (action) {
+    case "NONE":
+      return {};
 
-export function execute(action: Reaction["action"]): Promise<ExecuteResult> {
-  if (action === "NONE") return Promise.resolve({});
-
-  return queued(async () => {
-    if (action === "NETFLIX" || action === "YOUTUBE") {
-      // Acorda a TV (HDMI-CEC) antes de abrir o app.
-      await shell(["input", "keyevent", String(KEYS.POWER_ON)]);
-      const pkg = await launch(action);
-
-      await new Promise((r) => setTimeout(r, 1500));
-      const focus = await foreground();
-      const verified = focus ? focus.includes(pkg) : undefined;
-      if (verified === false) {
-        log.warn("App pedido mas outra tela esta na frente", { pacote: pkg, frente: focus.slice(0, 160) });
-      }
-      return { detail: pkg, verified };
+    case "NETFLIX":
+    case "YOUTUBE":
+    case "OPEN_APP": {
+      const target = action === "OPEN_APP" ? params.app : action;
+      if (!target) throw new FireTvError("Qual app?", "", "ERRO");
+      await keys(KEYS.POWER_ON); // acorda a TV antes
+      return { detail: await openApp(target) };
     }
 
-    const key = KEYS[action];
-    if (key === undefined) throw new FireTvError(`Acao desconhecida: ${action}`, "", "ERRO");
-    await shell(["input", "keyevent", String(key)]);
-    return {};
-  });
+    case "YOUTUBE_SEARCH": {
+      const pkg = await findApp("YOUTUBE");
+      if (!pkg) throw new FireTvError("YouTube nao esta instalado na Fire TV", "Instale o YouTube.", "SEM_APP");
+      await keys(KEYS.POWER_ON);
+      // "toca o video X": com YOUTUBE_API_KEY abre o primeiro video direto.
+      const video = params.play ? await findVideo(params.query ?? "") : null;
+      const url = video
+        ? `https://www.youtube.com/watch?v=${video.id}`
+        : `https://www.youtube.com/results?search_query=${encodeURIComponent(params.query ?? "")}`;
+      const out = await shell(["am", "start", "-a", "android.intent.action.VIEW", "-d", url, pkg], 8000, true);
+      if (/error|exception/i.test(out)) await launchPackage(pkg);
+      return { detail: video ? video.title : `busca "${params.query}"` };
+    }
+
+    case "POWER_ON":
+      await keys(KEYS.POWER_ON);
+      // Android 11+: pede para a TV ligar e mudar para a entrada da Fire TV.
+      await shell(["cmd", "hdmi_control", "onetouchplay"], 5000, true).catch(() => "");
+      return {};
+
+    default: {
+      const code = KEYS[action];
+      if (code === undefined) throw new FireTvError(`Acao desconhecida: ${action}`, "", "ERRO");
+      await keys(code, params.count ?? 1);
+      return {};
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -360,6 +554,8 @@ export type FireTvStatus = {
   fix?: string;
   code?: string;
   apps?: Record<string, string | null>;
+  /** HDMI-CEC ligado na Fire TV (necessario para ligar/desligar a TV). */
+  cec?: boolean;
   at: string;
 };
 
@@ -370,11 +566,11 @@ export async function checkFireTv(): Promise<FireTvStatus> {
       throw explainAdbError(e);
     });
     await ensureConnected(true);
-    const apps = {
-      NETFLIX: await findApp("NETFLIX"),
-      YOUTUBE: await findApp("YOUTUBE"),
-    };
-    return { ...base, ok: true, message: "Fire TV conectada", apps };
+    const installed = await installedCatalog();
+    const apps = Object.fromEntries(installed.map(({ app, pkg }) => [app.label, pkg]));
+    const cecOut = (await shell(["settings", "get", "global", "hdmi_control_enabled"], 5000, true)).trim();
+    const cec = cecOut === "1" ? true : cecOut === "0" ? false : undefined;
+    return { ...base, ok: true, message: "Fire TV conectada", apps, cec };
   } catch (error) {
     const e = explainAdbError(error);
     return { ...base, ok: false, message: e.message, fix: e.fix, code: e.code };
@@ -387,7 +583,10 @@ export function fireTvStatus(): FireTvStatus | undefined {
   return monitorStatus;
 }
 
-/** Conecta ao iniciar e confere a cada minuto. Loga so mudancas. */
+/**
+ * Conecta ao iniciar, confere a cada minuto e mantem a conexao "quente"
+ * (um eco a cada 20 s) para o primeiro comando nao esperar reconexao.
+ */
 export function startFireTvMonitor(intervalMs = 60_000): void {
   if (!fireTvEnabled()) {
     log.warn(
@@ -404,15 +603,16 @@ export function startFireTvMonitor(intervalMs = 60_000): void {
     if (!changed) return;
 
     if (s.ok) {
-      const missing = Object.entries(s.apps ?? {})
-        .filter(([, p]) => !p)
-        .map(([a]) => a);
       log.info("Fire TV conectada", {
         endereco: s.address,
-        netflix: s.apps?.NETFLIX ?? "NAO INSTALADO",
-        youtube: s.apps?.YOUTUBE ?? "NAO INSTALADO",
+        apps: Object.keys(s.apps ?? {}).join(", ") || "nenhum do catalogo",
+        hdmiCec: s.cec === undefined ? "?" : s.cec ? "ligado" : "DESLIGADO",
       });
-      if (missing.length) log.warn("Apps nao encontrados na Fire TV", { apps: missing.join(", ") });
+      if (s.cec === false) {
+        log.warn("HDMI-CEC desligado: o robo nao consegue ligar/desligar a TV, so a Fire TV", {
+          ativar: "Fire TV: Configuracoes > Tela e sons > Controle de dispositivos HDMI CEC = Ligado",
+        });
+      }
     } else {
       log.error(s.message, { verificar: s.fix });
     }
@@ -420,4 +620,7 @@ export function startFireTvMonitor(intervalMs = 60_000): void {
 
   void tick();
   setInterval(() => void tick(), intervalMs).unref();
+  setInterval(() => {
+    if (monitorStatus?.ok) void shell(["echo", "ok"], 4000).catch(() => {});
+  }, 20_000).unref();
 }

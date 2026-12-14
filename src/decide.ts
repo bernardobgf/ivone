@@ -12,6 +12,8 @@ import {
 import type { Confidence } from "./ai.js";
 import type { VadSegment } from "./audio.js";
 
+export type ActionParams = { app?: string; count?: number; query?: string; play?: boolean; minutes?: number };
+
 /** Fala clara e completa: nivel bem acima do ruido e quase sem audio perdido. */
 export function clearSpeech(v?: VadSegment & { lossPct?: number }): boolean {
   if (!v) return false;
@@ -37,6 +39,7 @@ export type Decision =
       action: Exclude<Reaction["action"], "NONE">;
       rule: string;
       wake: WakeMatch | null;
+      params?: ActionParams;
     }
   /** Conversa: a IA escolhe a expressao. */
   | { kind: "conversa"; command: string; wake: WakeMatch | null };
@@ -121,13 +124,17 @@ function decideText({ text, confidence, awake, rejected }: DecideInput): Decisio
     return { kind: "ignorar", reason: "comando vazio", wake };
   }
 
-  const { action, rule } = matchAction(command);
+  const match = matchAction(command);
+  const { action, rule } = match;
+  const params = { app: match.app, count: match.count, query: match.query, play: match.play, minutes: match.minutes };
 
   // Acoes sao reais (Fire TV): exigem mais seguranca do que conversa.
   if (action !== "NONE") {
+    // Acoes de TV sao reversiveis: so pede para repetir com confianca baixa,
+    // ou nome aproximado E confianca media sem o robo estar ouvindo.
     const unsure =
       confidence === "baixa" ||
-      (wake?.method === "aproximado" && confidence !== "alta");
+      (wake?.method === "aproximado" && confidence === "media" && wake.position !== "inicio");
 
     if (unsure) {
       return {
@@ -141,7 +148,7 @@ function decideText({ text, confidence, awake, rejected }: DecideInput): Decisio
       };
     }
 
-    return { kind: "acao", command, action, rule, wake };
+    return { kind: "acao", command, action, rule, wake, params };
   }
 
   if (confidence === "baixa") {

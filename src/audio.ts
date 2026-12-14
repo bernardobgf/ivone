@@ -316,6 +316,12 @@ export type VadOptions = {
   silenceMs?: number;
   /** Duracao maxima de uma frase, em ms. */
   maxMs?: number;
+  /**
+   * Pausa curta que dispara onPause (transcricao antecipada), em ms.
+   * Se a pessoa nao voltar a falar, o audio final e identico ao da pausa
+   * e o resultado ja esta pronto quando a frase termina.
+   */
+  pauseMs?: number;
 };
 
 export type VadStart = {
@@ -394,7 +400,10 @@ export class Vad {
   private readonly startRatio: number;
   private readonly endRatio: number;
   private readonly silenceFrames: number;
+  private readonly pauseFrames: number;
   private readonly maxFrames: number;
+  /** Chamado numa pausa curta com o audio ate ali (ver VadOptions.pauseMs). */
+  onPause?: (pcm: Buffer) => void;
   private readonly threshold: number;
 
   constructor(
@@ -409,6 +418,7 @@ export class Vad {
     this.startRatio = o.startRatio ?? 3;
     this.endRatio = o.endRatio ?? 2.5;
     this.silenceFrames = Math.round((o.silenceMs ?? 700) / FRAME_MS);
+    this.pauseFrames = Math.round((o.pauseMs ?? 300) / FRAME_MS);
     this.maxFrames = Math.round((o.maxMs ?? 12000) / FRAME_MS);
   }
 
@@ -551,6 +561,19 @@ export class Vad {
       this.quiet = 0;
     } else {
       this.quiet++;
+    }
+
+    // Pausa: entrega o audio ate aqui para transcricao antecipada. Com
+    // pauseFrames == KEEP_TAIL_FRAMES, o audio final (se a pessoa nao
+    // voltar a falar) e exatamente este.
+    if (
+      this.onPause &&
+      this.quiet === this.pauseFrames &&
+      this.pauseFrames < this.silenceFrames &&
+      this.speechFrames >= this.MIN_SPEECH_FRAMES
+    ) {
+      const trim = Math.max(0, this.quiet - this.KEEP_TAIL_FRAMES);
+      this.onPause(Buffer.concat(this.active.slice(0, this.active.length - trim)));
     }
 
     const bySilence = this.quiet >= this.silenceFrames;

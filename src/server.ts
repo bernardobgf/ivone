@@ -7,9 +7,11 @@ import { z } from "zod";
 
 import { env } from "./config.js";
 import { Vad, FRAME, FrameJoiner, splitFrames, MAX_FRAMES_PER_MESSAGE } from "./audio.js";
-import { react, transcribeWithFallback, sttPrompt, fallbackModel, type Transcription } from "./ai.js";
+import { appByKey } from "./apps.js";
+import { react, interpretCommand, transcribe, transcribeWithFallback, sttPrompt, fallbackModel, type Transcription } from "./ai.js";
 import { WAKE_NAME } from "./personality.js";
-import { decide, clearSpeech, type Decision } from "./decide.js";
+import { decide, clearSpeech, type Decision, type ActionParams } from "./decide.js";
+import type { Reaction } from "./personality.js";
 import { execute, explainAdbError, startFireTvMonitor, fireTvStatus } from "./firestick.js";
 import { logger, enabled } from "./log.js";
 import { debugEnabled, saveUtterance } from "./debug.js";
@@ -35,7 +37,91 @@ let micState: { status: string; issues: MicIssue[]; firmware?: unknown; at?: str
   issues: [],
 };
 
-const WAKE_TIMEOUT = 8000;
+const WAKE_TIMEOUT = 10000;
+const FOLLOW_UP_MS = 10000;
+
+const ACTION_TEXT: Record<string, string> = {
+  POWER_ON: "Ligando a TV",
+  POWER_OFF: "Desligando a TV",
+  VOLUME_UP: "Volume +",
+  VOLUME_DOWN: "Volume -",
+  MUTE: "Mudo",
+  PLAY_PAUSE: "Play/Pause",
+  HOME: "Tela inicial",
+  BACK: "Voltando",
+  MENU: "Menu",
+  SEARCH: "Pesquisa",
+  NEXT: "Proximo",
+  PREVIOUS: "Anterior",
+  REWIND: "Voltando um pouco",
+  FAST_FORWARD: "Avancando",
+  CAPTIONS: "Legendas",
+  CHANNEL_UP: "Canal +",
+  CHANNEL_DOWN: "Canal -",
+  UP: "Cima",
+  DOWN: "Baixo",
+  LEFT: "Esquerda",
+  RIGHT: "Direita",
+  OK: "OK",
+};
+
+// Ultimo comando de TV (para "de novo") e timer de desligar a TV.
+let lastAction: { action: Exclude<Reaction["action"], "NONE">; params?: ActionParams } | undefined;
+let sleepTimer: { at: number; timer: NodeJS.Timeout } | undefined;
+
+const LOCAL_ACTIONS = new Set(["TIME", "DATE", "SLEEP_TIMER", "CANCEL_TIMER"]);
+
+/** Executa uma acao do proprio robo e devolve o texto para a tela. */
+function runLocalAction(action: string, params: ActionParams, ulog: ReturnType<typeof logger>): string {
+  const now = new Date();
+  switch (action) {
+    case "TIME":
+      return `Sao ${now.toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" })}`;
+    case "DATE":
+      return now.toLocaleDateString("pt-BR", { weekday: "long", day: "numeric", month: "long" });
+    case "CANCEL_TIMER":
+      if (!sleepTimer) return "Nenhum timer ativo";
+      clearTimeout(sleepTimer.timer);
+      sleepTimer = undefined;
+      return "Timer cancelado";
+    case "SLEEP_TIMER": {
+      const minutes = params.minutes ?? 30;
+      if (sleepTimer) clearTimeout(sleepTimer.timer);
+      const at = Date.now() + minutes * 60_000;
+      const timer = setTimeout(() => {
+        sleepTimer = undefined;
+        const tv = logger("TIMER");
+        if (!FIRE_TV_ENABLED) {
+          tv.warn("Timer terminou, mas FIRE_TV_ENABLED=false: TV nao foi desligada");
+          return;
+        }
+        execute("POWER_OFF")
+          .then(() => tv.info("TV desligada pelo timer"))
+          .catch((e) => tv.error("Timer nao conseguiu desligar a TV", { erro: explainAdbError(e).message }));
+      }, minutes * 60_000);
+      timer.unref();
+      sleepTimer = { at, timer };
+      ulog.info("Timer de desligar a TV", { minutos: minutes, as: new Date(at).toLocaleTimeString("pt-BR") });
+      return `Desligo a TV em ${minutes} min`;
+    }
+  }
+  return "";
+}
+
+/** Texto curto da acao para a tela do robo. */
+function describeAction(
+  d: { action: string; params?: ActionParams },
+  detail?: string,
+): string {
+  const p = d.params ?? {};
+  if (d.action === "NETFLIX" || d.action === "YOUTUBE" || d.action === "OPEN_APP") {
+    const label = appByKey(p.app ?? d.action)?.label ?? detail ?? p.app ?? d.action;
+    return `Abrindo ${label}`;
+  }
+  if (d.action === "YOUTUBE_SEARCH") return `${p.play ? "Tocando" : "YouTube"}: ${detail ?? p.query ?? ""}`;
+  const base = ACTION_TEXT[d.action] ?? d.action;
+  return p.count && p.count > 1 ? `${base} x${p.count}` : base;
+}
 const REACTION_DURATION = 3500;
 const METER_INTERVAL = 5000;
 
@@ -246,22 +332,22 @@ wss.on("connection", (ws, req: { socket?: { remoteAddress?: string } } = {}) => 
     clearTimeout(wakeTimer);
   }
 
-  function wake(reason: string): void {
+  function wake(reason: string, ms = WAKE_TIMEOUT, showFace = true): void {
     clearTimeout(wakeTimer);
 
-    awakeUntil = Date.now() + WAKE_TIMEOUT;
+    awakeUntil = Date.now() + ms;
 
-    logger("ESCUTA").debug(`Ouvindo por ${WAKE_TIMEOUT / 1000} s (pode falar sem o nome)`, {
+    logger("ESCUTA").debug(`Ouvindo por ${ms / 1000} s (pode falar sem o nome)`, {
       motivo: reason,
     });
 
-    face("LISTENING");
+    if (showFace) face("LISTENING");
 
     wakeTimer = setTimeout(() => {
       sleep();
       logger("ESCUTA").debug("Tempo de escuta encerrado");
       if (!busy) face("IDLE");
-    }, WAKE_TIMEOUT);
+    }, ms);
   }
 
   // -------------------------------------------------------------------------
@@ -276,6 +362,8 @@ wss.on("connection", (ws, req: { socket?: { remoteAddress?: string } } = {}) => 
     input: string | Buffer;
     awake: boolean;
     at: number;
+    /** Transcricao antecipada (comecou na pausa). */
+    first?: Promise<Transcription>;
     vad?: VadSegment & { lossPct?: number };
   };
 
@@ -287,9 +375,10 @@ wss.on("connection", (ws, req: { socket?: { remoteAddress?: string } } = {}) => 
     input: string | Buffer,
     awake = false,
     vad?: VadSegment & { lossPct?: number },
+    first?: Promise<Transcription>,
   ): number {
     const id = ++utteranceCounter;
-    queue.push({ id, input, awake, at: Date.now(), vad });
+    queue.push({ id, input, awake, at: Date.now(), vad, first });
 
     while (queue.length > MAX_QUEUE) {
       const dropped = queue.shift()!;
@@ -369,7 +458,9 @@ wss.on("connection", (ws, req: { socket?: { remoteAddress?: string } } = {}) => 
           vad: item.vad,
           awake: wasAwake,
           log: stt,
+          first: item.first,
         });
+        if (item.first) meta.antecipada = true;
         transcription = result;
         if (second) meta.segundaTentativa = { ...second, audio: undefined };
 
@@ -471,25 +562,74 @@ wss.on("connection", (ws, req: { socket?: { remoteAddress?: string } } = {}) => 
           break;
       }
 
-      // Cada ativacao aceita um comando.
-      sleep();
+      // Frase que as regras nao entenderam: a IA tenta achar um comando de
+      // TV ("ta muito alto aqui" -> VOLUME_DOWN).
+      if (decision.kind === "conversa" && transcription.confidence !== "baixa") {
+        const intent = await interpretCommand(decision.command, ulog.child("IA"));
+        if (intent) {
+          meta.interpretacaoIa = intent;
+          decision = {
+            kind: "acao",
+            command: decision.command,
+            action: intent.action,
+            rule: "ia",
+            wake: decision.wake,
+            params: { app: intent.app, count: intent.count, query: intent.query },
+          };
+        }
+      }
+
+      // Conversa encerra a ativacao; depois de um comando o robo continua
+      // ouvindo por 10 s ("mais alto", "de novo", "volta") sem o nome.
+      if (decision.kind === "acao") wake("comando seguinte", FOLLOW_UP_MS, false);
+      else sleep();
+
+      // "de novo" / "mais": repete o ultimo comando de TV.
+      if (decision.kind === "acao" && decision.action === "REPEAT") {
+        if (lastAction) {
+          decision = { ...decision, action: lastAction.action, params: lastAction.params, rule: "repetir" };
+        } else {
+          send({ type: "reaction", emotion: "CURIOUS", action: "NONE", reply: "Repetir o que?" });
+          face("CURIOUS", REACTION_DURATION);
+          return;
+        }
+      }
+
+      // Acoes do proprio robo (nao vao para a TV).
+      if (decision.kind === "acao" && LOCAL_ACTIONS.has(decision.action)) {
+        const reply = runLocalAction(decision.action, decision.params ?? {}, ulog);
+        meta.reacao = { emotion: "HAPPY", action: decision.action, reply };
+        meta.fireTv = "local";
+        send({ type: "reaction", emotion: "HAPPY", action: "NONE", reply });
+        face("HAPPY", REACTION_DURATION);
+        return;
+      }
 
       // 3. Acao na Fire TV ---------------------------------------------------
       if (decision.kind === "acao") {
+        lastAction = { action: decision.action, params: decision.params };
         const tv = ulog.child("FIRE TV");
         let reply = "Comando reconhecido!";
 
         if (FIRE_TV_ENABLED) {
           const t0 = performance.now();
           try {
-            const r = await execute(decision.action);
-            meta.fireTv = r.verified === false ? "executado (app nao confirmado na tela)" : "executado";
+            // Mostra a reacao ja (resposta rapida); se a TV falhar, corrige.
+            const quick = describeAction(decision);
+            send({ type: "reaction", emotion: "HAPPY", action: decision.action, reply: quick });
+            face("HAPPY", REACTION_DURATION);
+            const r = await execute(decision.action, decision.params);
+            meta.fireTv = "executado";
+            reply = describeAction(decision, r.detail);
+            // Ex.: titulo do video encontrado.
+            if (reply !== quick) send({ type: "reaction", emotion: "HAPPY", action: "NONE", reply });
             tv.debug("Executado", {
               acao: decision.action,
               app: r.detail,
-              naTela: r.verified,
               ms: Math.round(performance.now() - t0),
             });
+            meta.reacao = { emotion: "HAPPY", action: decision.action, reply };
+            return;
           } catch (error) {
             const e = explainAdbError(error);
             tv.error(`Falha ao executar ${decision.action}: ${e.message}`, { verificar: e.fix });
@@ -576,6 +716,7 @@ wss.on("connection", (ws, req: { socket?: { remoteAddress?: string } } = {}) => 
     },
 
     (info) => {
+      speculative = undefined;
       activatedAtCapture = isAwake();
       speechStartAt = Date.now();
       speechStartFrames = totalFrames;
@@ -595,7 +736,11 @@ wss.on("connection", (ws, req: { socket?: { remoteAddress?: string } } = {}) => 
       const lossPct =
         wallMs >= 1000 ? Math.max(0, Math.min(100, Math.round(100 * (1 - receivedMs / wallMs)))) : 0;
 
-      const id = enqueue(pcm, activatedAtCapture, { ...info, lossPct });
+      // Mesmo audio da pausa: aproveita a transcricao que ja comecou.
+      const early = speculative && speculative.length === pcm.length ? speculative.promise : undefined;
+      speculative = undefined;
+
+      const id = enqueue(pcm, activatedAtCapture, { ...info, lossPct }, early);
       logger(`#${id} VAD`).debug("Frase capturada", {
         duracaoMs: info.durationMs,
         audioPerdido: lossPct >= 10 ? `${lossPct}%` : undefined,
@@ -641,6 +786,16 @@ wss.on("connection", (ws, req: { socket?: { remoteAddress?: string } } = {}) => 
       activatedAtCapture = false;
     },
   );
+
+  // Transcricao antecipada: na pausa de 300 ms ja manda ao Whisper. Se a
+  // pessoa nao voltar a falar, a frase termina 400 ms depois com o
+  // resultado pronto (ou quase).
+  let speculative: { length: number; promise: Promise<Transcription> } | undefined;
+  vad.onPause = (pcm) => {
+    const promise = transcribe(pcm, logger("STT").child("antecipada"));
+    promise.catch(() => {});
+    speculative = { length: pcm.length, promise };
+  };
 
   // Log periodico: o firmware esta mandando audio? Em que nivel?
   const meterTimer = setInterval(() => {

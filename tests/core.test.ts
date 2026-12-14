@@ -622,7 +622,10 @@ test("fire tv: connects, opens Netflix with the Fire TV launcher and reconnects 
         connected = false;
         return fail("error: device offline");
       }
-      if (cmd.includes("pm list packages")) return { stdout: "package:com.netflix.ninja\npackage:com.amazon.tv.launcher\n", stderr: "" };
+      if (cmd.includes("pm list packages")) return { stdout: "package:com.netflix.ninja\npackage:com.amazon.tv.launcher\npackage:com.globo.globotv\n", stderr: "" };
+      if (cmd.includes("resolve-activity") && cmd.includes("com.globo.globotv") && cmd.includes("LEANBACK")) {
+        return { stdout: "priority=0 preferredOrder=0\ncom.globo.globotv/.tv.MainActivity\n", stderr: "" };
+      }
       // Como numa Fire TV real: so a categoria LEANBACK abre o app.
       if (cmd.includes("monkey") && cmd.includes(".LAUNCHER")) return fail("** No activities found to run, monkey aborted.");
       if (cmd.includes("monkey")) return { stdout: "Events injected: 1", stderr: "" };
@@ -634,14 +637,23 @@ test("fire tv: connects, opens Netflix with the Fire TV launcher and reconnects 
 
   try {
     const r = await ft.execute("NETFLIX");
-    assert.equal(r.detail, "com.netflix.ninja");
-    assert.equal(r.verified, true);
+    assert.equal(r.detail, "Netflix");
     assert.ok(calls.some((c) => c.startsWith("connect")), "conectou sozinho");
     assert.ok(calls.filter((c) => c.startsWith("connect")).length >= 2, "reconectou apos offline");
     assert.ok(calls.some((c) => c.includes("LEANBACK_LAUNCHER")));
 
-    await ft.execute("VOLUME_UP");
-    assert.ok(calls.at(-1)!.endsWith("input keyevent 24"));
+    await ft.execute("VOLUME_UP", { count: 3 });
+    assert.ok(calls.at(-1)!.endsWith("input keyevent 24 24 24"));
+
+    // App do catalogo pela activity resolvida (sem monkey).
+    const g = await ft.execute("OPEN_APP", { app: "GLOBOPLAY" });
+    assert.equal(g.detail, "Globoplay");
+    assert.ok(calls.some((c) => c.includes("am start -n com.globo.globotv/.tv.MainActivity")));
+
+    // App fora do catalogo, pelo nome falado.
+    await ft.execute("OPEN_APP", { app: "globotv" });
+
+    await assert.rejects(ft.execute("OPEN_APP", { app: "DISNEY" }), (e: Error & { code?: string }) => e.code === "SEM_APP");
 
     await assert.rejects(ft.execute("YOUTUBE"), (e: Error & { code?: string }) => e.code === "SEM_APP");
   } finally {
@@ -663,5 +675,77 @@ test("fire tv: unauthorized TV gives a clear fix", async () => {
     assert.match(s.fix ?? "", /Permitir/);
   } finally {
     ft._setAdbRunner();
+  }
+});
+
+
+// --- Mais comandos -------------------------------------------------------------------
+
+test("apps, counts, YouTube search and media commands", () => {
+  const cases: [string, string, Partial<{ app: string; count: number; query: string }>?][] = [
+    ["Ivone, abre o Globoplay", "OPEN_APP", { app: "GLOBOPLAY" }],
+    ["Ivone, coloca a Disney", "OPEN_APP", { app: "DISNEY" }],
+    ["Ivone, abre o Prime Video", "OPEN_APP", { app: "PRIME_VIDEO" }],
+    ["Ivone, abre o Max", "OPEN_APP", { app: "MAX" }],
+    ["Ivone, Spotify", "OPEN_APP", { app: "SPOTIFY" }],
+    ["Ivone, abre o YouTube Kids", "OPEN_APP", { app: "YOUTUBE_KIDS" }],
+    ["Ivone, abre as configurações", "OPEN_APP", { app: "SETTINGS" }],
+    ["Ivone, abre o app do Telecine", "OPEN_APP", { app: "TELECINE" }],
+    ["Ivone, abre o aplicativo zapping", "OPEN_APP", { app: "zapping" }],
+    ["Ivone, aumenta o volume 3 vezes", "VOLUME_UP", { count: 3 }],
+    ["Ivone, abaixa o volume cinco vezes", "VOLUME_DOWN", { count: 5 }],
+    ["Ivone, tá muito alto", "VOLUME_DOWN"],
+    ["Ivone, desce três vezes", "DOWN", { count: 3 }],
+    ["Ivone, procura receita de bolo no YouTube", "YOUTUBE_SEARCH", { query: "receita de bolo" }],
+    ["Ivone, coloca música do Queen no YouTube", "YOUTUBE_SEARCH", { query: "musica do queen" }],
+    ["Ivone, próximo episódio", "NEXT"],
+    ["Ivone, avança", "FAST_FORWARD"],
+    ["Ivone, volta um pouco", "REWIND"],
+    ["Ivone, liga a legenda", "CAPTIONS"],
+    ["Ivone, abre o menu", "MENU"],
+    ["Ivone, fecha isso", "BACK"],
+    ["Ivone, abre o Netflix, não, o YouTube", "YOUTUBE"],
+  ];
+  for (const [t, action, params] of cases) {
+    const m = matchAction(t);
+    assert.equal(m.action, action, t);
+    for (const [k, v] of Object.entries(params ?? {})) assert.equal((m as Record<string, unknown>)[k], v, `${t} ${k}`);
+  }
+  for (const t of ["Ivone, não abre o Netflix", "Ivone, o Max chegou", "Ivone, a Globo falou disso ontem na novela das nove"]) {
+    assert.equal(matchAction(t).action, "NONE", t);
+  }
+});
+
+test("follow-up and approximate name with medium confidence still act", () => {
+  const d = decide({ text: "Ivoni, aumenta o volume", confidence: "media", awake: false });
+  assert.equal(d.kind, "acao");
+  assert.equal(decide({ text: "Ivoni, aumenta o volume", confidence: "baixa", awake: false }).kind, "repetir");
+});
+
+// --- Acoes especificas ------------------------------------------------------------
+
+test("specific actions: videos, seconds, timer, repeat, time", () => {
+  const cases: [string, string, Record<string, unknown>?][] = [
+    ["Ivone, toca o vídeo do gato caindo", "YOUTUBE_SEARCH", { play: true, query: "gato caindo" }],
+    ["Ivone, coloca a música Evidências", "YOUTUBE_SEARCH", { play: true, query: "musica evidencias" }],
+    ["Ivone, coloca Evidências no YouTube", "YOUTUBE_SEARCH", { play: true, query: "evidencias" }],
+    ["Ivone, procura receita de bolo no YouTube", "YOUTUBE_SEARCH", { play: false }],
+    ["Ivone, volta 30 segundos", "REWIND", { count: 3 }],
+    ["Ivone, avança 2 minutos", "FAST_FORWARD", { count: 12 }],
+    ["Ivone, desliga a TV em 30 minutos", "SLEEP_TIMER", { minutes: 30 }],
+    ["Ivone, desliga a TV daqui a meia hora", "SLEEP_TIMER", { minutes: 30 }],
+    ["Ivone, desliga a TV daqui a uma hora e meia", "SLEEP_TIMER", { minutes: 90 }],
+    ["Ivone, cancela o timer", "CANCEL_TIMER"],
+    ["Ivone, não desliga mais a TV", "CANCEL_TIMER"],
+    ["de novo", "REPEAT"],
+    ["Ivone, mais", "REPEAT"],
+    ["Ivone, que horas são?", "TIME"],
+    ["Ivone, que dia é hoje?", "DATE"],
+    ["Ivone, desliga a TV", "POWER_OFF"],
+  ];
+  for (const [t, action, params] of cases) {
+    const m = matchAction(t);
+    assert.equal(m.action, action, t);
+    for (const [k, v] of Object.entries(params ?? {})) assert.equal((m as Record<string, unknown>)[k], v, `${t} ${k}`);
   }
 });

@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { findAppInText } from "./apps.js";
 
 export const emotions = [
   "IDLE",
@@ -32,6 +33,22 @@ export const actions = [
   "VOLUME_UP",
   "VOLUME_DOWN",
   "MUTE",
+  "OPEN_APP",
+  "YOUTUBE_SEARCH",
+  "MENU",
+  "SEARCH",
+  "REWIND",
+  "FAST_FORWARD",
+  "NEXT",
+  "PREVIOUS",
+  "CAPTIONS",
+  "CHANNEL_UP",
+  "CHANNEL_DOWN",
+  "SLEEP_TIMER",
+  "CANCEL_TIMER",
+  "REPEAT",
+  "TIME",
+  "DATE",
 ] as const;
 
 export const reactionSchema = z.object({
@@ -259,7 +276,6 @@ const OPEN_VERBS =
 const YOUTUBE = /\b(you ?tube|youtub|yutube|iutube|iu tube|iutubi|youtubi|yu tube)\b/;
 const NETFLIX = /\b(net ?flix|netiflix|netflics|netflex|neflix|netfliques)\b/;
 
-const NEGATION = /\b(nao|nunca|jamais)\b/;
 
 // Grafias que o Whisper inventa para os apps ("Metflix", "Iutubi", "you
 // tub"): comparacao fonetica palavra a palavra (e pares de palavras).
@@ -312,7 +328,68 @@ export type ActionMatch = {
   action: Reaction["action"];
   /** Regra que reconheceu, para os logs. */
   rule: string;
+  /** App do catalogo (OPEN_APP) ou nome falado de um app desconhecido. */
+  app?: string;
+  /** Quantas vezes repetir (volume, setas, voltar...). */
+  count?: number;
+  /** Texto de busca (YOUTUBE_SEARCH). */
+  query?: string;
+  /** Tocar o primeiro video em vez de so mostrar a busca. */
+  play?: boolean;
+  /** Minutos (SLEEP_TIMER). */
+  minutes?: number;
 };
+
+const TENS: Record<string, number> = {
+  dez: 10, quinze: 15, vinte: 20, trinta: 30, quarenta: 40, cinquenta: 50, sessenta: 60, noventa: 90,
+};
+
+/** "30 minutos", "meia hora", "uma hora e meia", "duas horas" -> minutos. */
+export function parseMinutes(t: string): number | undefined {
+  if (/\bmeia hora\b/.test(t)) return 30;
+  const m = t.match(/\b(\d{1,3}|um|uma|dois|duas|tres|quatro|cinco|seis|dez|quinze|vinte|trinta|quarenta|cinquenta|sessenta|noventa)(?: e (\d{1,2}|cinco|dez|quinze|vinte|trinta))? (minutos?|min|horas?|h)\b( e meia)?/);
+  if (!m) return undefined;
+  const n = (w: string) => Number(w) || TENS[w] || NUMBERS[w] || 0;
+  let v = n(m[1]) + (m[2] ? n(m[2]) : 0);
+  if (/^h/.test(m[3])) v = v * 60 + (m[4] ? 30 : 0);
+  return v > 0 && v <= 600 ? v : undefined;
+}
+
+/** "volta 30 segundos", "avanca 2 minutos" -> toques de 10 s. */
+function seekPresses(t: string): number | undefined {
+  const m = t.match(/\b(\d{1,3}|dez|quinze|vinte|trinta|quarenta|cinquenta|sessenta|um|uma|dois|duas|tres|cinco) (segundos?|seg|minutos?|min)\b/);
+  if (!m) return undefined;
+  const v = Number(m[1]) || TENS[m[1]] || NUMBERS[m[1]] || 0;
+  const seconds = /^m/.test(m[2]) ? v * 60 : v;
+  return Math.min(20, Math.max(1, Math.round(seconds / 10)));
+}
+
+const NUMBERS: Record<string, number> = {
+  um: 1, uma: 1, dois: 2, duas: 2, tres: 3, quatro: 4, cinco: 5, seis: 6, sete: 7,
+  oito: 8, nove: 9, dez: 10, onze: 11, doze: 12, quinze: 15, vinte: 20,
+};
+
+/** "3 vezes", "tres vezes", "um pouco", "bastante" -> quantas repeticoes. */
+export function parseCount(t: string): number | undefined {
+  const m = t.match(/\b(\d{1,2}|um|uma|dois|duas|tres|quatro|cinco|seis|sete|oito|nove|dez|onze|doze|quinze|vinte) (vezes|vez|x|pontos?|niveis?|nivel|casas?)\b/);
+  if (m) return Math.min(20, Math.max(1, Number(m[1]) || NUMBERS[m[1]] || 1));
+  if (/\b(bastante|muito|bem mais|varias vezes|um monte)\b/.test(t)) return 5;
+  if (/\b(um pouco|um pouquinho|pouquinho|um tiquinho)\b/.test(t)) return 2;
+  return undefined;
+}
+
+const SEARCH_VERBS =
+  "procura|procure|procurar|pesquisa|pesquise|pesquisar|busca|busque|buscar|toca|toque|tocar|coloca|coloque|bota|bote|poe|passa|mostra|mostre|acha|ache";
+
+/** "procura receita de bolo no YouTube" -> "receita de bolo". */
+function youtubeQuery(t: string): string | undefined {
+  const m =
+    t.match(new RegExp(`\\b(?:${SEARCH_VERBS}) (?:(?:o|a|um|uma) )?(?:video (?:de |do |da |dos |das )?)?(.+?) no (?:you ?tube|iutubi|yutube)\\b`)) ??
+    t.match(/\bno (?:you ?tube|iutubi|yutube) (?:procura|pesquisa|busca|procure|pesquise|busque) (?:por )?(.+)$/);
+  const q = m?.[1]?.trim();
+  if (!q || /^(o|a)$/.test(q) || q.split(" ").length > 10) return undefined;
+  return q;
+}
 
 export function matchAction(text: string): ActionMatch {
   const t = words(removeWakeWord(text));
@@ -321,32 +398,75 @@ export function matchAction(text: string): ActionMatch {
 
   if (!t) return none("vazio");
 
-  // "Nao abre o Netflix" nao pode abrir o Netflix.
-  if (NEGATION.test(t)) return none("negacao");
+  // Antes da negacao: "nao desliga mais a TV" cancela o timer.
+  if (/\b(cancela|cancele|cancelar|desativa|desative|tira|tire)\b.*\b(timer|desligamento|temporizador|programacao)\b|\bnao (desliga|desligue) mais\b/.test(t)) {
+    return { action: "CANCEL_TIMER", rule: "cancelar timer" };
+  }
+  const minutes = parseMinutes(t);
+  if (minutes && /\b(desliga|desligue|desligar|apaga|timer|temporizador|dormir)\b/.test(t) && /\b(em|daqui|depois|de|por)\b/.test(t)) {
+    return { action: "SLEEP_TIMER", rule: "timer", minutes };
+  }
 
+  if (/^(de novo|denovo|repete|repita|repetir|outra vez|mais uma vez|mais|mais um pouco|again)$/.test(t)) {
+    return { action: "REPEAT", rule: "repetir" };
+  }
+  if (/\b(que horas|que hora e|que hora sao|horario agora|me diz a hora)\b/.test(t)) return { action: "TIME", rule: "hora" };
+  if (/\b(que dia e hoje|que dia hoje|qual a data|que data e hoje|dia de hoje)\b/.test(t)) return { action: "DATE", rule: "data" };
+
+  // "Nao abre o Netflix" nao pode abrir o Netflix. So a negacao no comeco
+  // conta: "abre o Netflix, nao, o YouTube" e uma correcao.
+  if (/\b(nao|nunca|jamais) (precisa )?(abre|abra|abrir|liga|ligue|ligar|desliga|desligue|desligar|coloca|coloque|bota|aumenta|aumente|abaixa|abaixe|pausa|pause|volta|volte|muda|mude)\b/.test(t)) {
+    return none("negacao");
+  }
+
+  const times = parseCount(t);
+  const verb = OPEN_VERBS.test(t);
+
+  // Busca no YouTube ("procura receita de bolo no YouTube").
+  const query = youtubeQuery(t);
+  if (query) {
+    const play = !/\b(procura|procure|procurar|pesquisa|pesquise|pesquisar|busca|busque|buscar)\b/.test(t);
+    return { action: "YOUTUBE_SEARCH", rule: play ? "tocar video" : "busca youtube", query, app: "YOUTUBE", play };
+  }
+  // "toca o video do gato caindo", "coloca a musica Evidencias" (sem "no YouTube").
+  const video = t.match(/\b(?:toca|toque|tocar|coloca|coloque|bota|bote|poe|passa|abre|abra|mostra|mostre) (?:o |a |um |uma )?(video|clipe|musica|cancao) (?:de |do |da |dos |das )?(.{3,60})$/);
+  if (video) {
+    return { action: "YOUTUBE_SEARCH", rule: "tocar video", query: `${video[1] === "video" ? "" : video[1] + " "}${video[2]}`.trim(), app: "YOUTUBE", play: true };
+  }
+
+  // Apps e servicos.
   let youtube = YOUTUBE.test(t);
   let netflix = NETFLIX.test(t);
-
   if (!youtube && !netflix) {
     const fuzzy = fuzzyApp(t);
     youtube = fuzzy === "YOUTUBE";
     netflix = fuzzy === "NETFLIX";
   }
 
-  if (youtube !== netflix) {
+  // Correcao no meio da frase: "abre o Netflix, nao, o YouTube" vale o ultimo.
+  if (youtube && netflix && /\bnao\b/.test(t)) {
+    const lastYoutube = Math.max(t.lastIndexOf("you"), t.lastIndexOf("iutub"), t.lastIndexOf("yutub"));
+    const lastNetflix = Math.max(t.lastIndexOf("net"), t.lastIndexOf("nefl"));
+    youtube = lastYoutube > lastNetflix;
+    netflix = !youtube;
+  }
+
+  let app = findAppInText(t, verb);
+  // "you tubi" e YouTube, nao o app Tubi; so "YouTube Kids" e mais especifico.
+  if (app && youtube !== netflix && app.key !== "YOUTUBE_KIDS") app = null;
+  if (app && app.key !== "NETFLIX" && app.key !== "YOUTUBE") {
+    if (verb || count <= 3) return { action: "OPEN_APP", rule: verb ? "verbo+app" : "so-app", app: app.key };
+  } else if (youtube !== netflix) {
     // Com verbo ("coloca o YouTube") ou so o nome ("YouTube", "o Netflix").
-    if (OPEN_VERBS.test(t) || count <= 2) {
-      return {
-        action: youtube ? "YOUTUBE" : "NETFLIX",
-        rule: OPEN_VERBS.test(t) ? "verbo+app" : "so-app",
-      };
+    if (verb || count <= 3) {
+      return { action: youtube ? "YOUTUBE" : "NETFLIX", rule: verb ? "verbo+app" : "so-app" };
     }
     return none("app sem verbo");
   }
 
   // TV e volume: antes das direcoes ("sobe o volume" nao e "pra cima").
-  if (count <= 7) {
-    const tv = /\b(tv|teve|tevê|televisao|televisor|tela)\b/.test(t);
+  if (count <= 9) {
+    const tv = /\b(tv|teve|televisao|televisor|tela|aparelho|fire stick|fire tv|firestick)\b/.test(t);
 
     if (/\b(desliga|desligue|desligar|apaga|apague|apagar)\b/.test(t) && (tv || count <= 2)) {
       return { action: "POWER_OFF", rule: "desligar tv" };
@@ -362,16 +482,34 @@ export function matchAction(text: string): ActionMatch {
     const volume = /\b(volume|som|audio)\b/.test(t);
     if (
       (volume && /\b(aumenta|aumente|aumentar|sobe|suba|subir|mais|cima|alto|maior)\b/.test(t)) ||
-      /\bmais alto\b/.test(t)
+      /\b(mais alto|ta baixo|esta baixo|nao (to|estou) (ouvindo|escutando)|nao da pra (ouvir|escutar))\b/.test(t)
     ) {
-      return { action: "VOLUME_UP", rule: "volume +" };
+      return { action: "VOLUME_UP", rule: "volume +", count: times ?? 2 };
     }
     if (
       (volume && /\b(abaixa|abaixe|abaixar|diminui|diminua|diminuir|baixa|baixe|baixar|desce|desca|reduz|reduza|menos|baixo|menor)\b/.test(t)) ||
-      /\bmais baixo\b/.test(t)
+      /\b(mais baixo|ta alto|esta alto|muito alto|ta muito alto)\b/.test(t)
     ) {
-      return { action: "VOLUME_DOWN", rule: "volume -" };
+      return { action: "VOLUME_DOWN", rule: "volume -", count: times ?? 2 };
     }
+
+    if (/\b(legenda|legendas|closed caption)\b/.test(t)) return { action: "CAPTIONS", rule: "legendas" };
+    if (/\b(proximo canal|canal (pra cima|acima|seguinte|mais))\b/.test(t)) return { action: "CHANNEL_UP", rule: "canal +" };
+    if (/\b(canal anterior|canal (pra baixo|abaixo|menos))\b/.test(t)) return { action: "CHANNEL_DOWN", rule: "canal -" };
+  }
+
+  // Midia.
+  if (/\b(proximo|proxima|pula|pule|pular|avanca pro proximo|seguinte)\b.*\b(episodio|video|musica|faixa|capitulo)\b|\bproximo episodio\b/.test(t)) {
+    return { action: "NEXT", rule: "proximo" };
+  }
+  if (/\b(episodio|video|musica|faixa) anterior\b|\bvolta (o|a|pro|pra) (episodio|video|musica|faixa) anterior\b/.test(t)) {
+    return { action: "PREVIOUS", rule: "anterior" };
+  }
+  if (/\b(adianta|adiante|adiantar|avanca|avance|avancar|acelera|pra frente)\b/.test(t) && !/\b(menu|tela)\b/.test(t)) {
+    return { action: "FAST_FORWARD", rule: "avancar", count: seekPresses(t) ?? times };
+  }
+  if (/\b(retrocede|retroceda|retroceder|rebobina|volta um pouco|volta uns|volta alguns|atrasa)\b|\b(volta|volte) \S+ (segundos?|minutos?)\b/.test(t)) {
+    return { action: "REWIND", rule: "retroceder", count: seekPresses(t) ?? times };
   }
 
   if (
@@ -385,25 +523,32 @@ export function matchAction(text: string): ActionMatch {
   if (/\b(inicio|home|tela inicial|menu inicial|menu principal|pagina inicial|tela principal)\b/.test(t)) {
     return { action: "HOME", rule: "inicio" };
   }
+  if (/\b(menu|opcoes)\b/.test(t)) return { action: "MENU", rule: "menu" };
+  if (/\b(pesquisa|pesquisar|busca|buscar|procurar)\b/.test(t) && count <= 3) return { action: "SEARCH", rule: "busca" };
+  if (/\b(configuracoes|configuracao|ajustes)\b/.test(t)) return { action: "OPEN_APP", rule: "configuracoes", app: "SETTINGS" };
 
-  // Direcoes e OK so em frases curtas ("Ivone, pra cima").
-  if (count <= 5) {
-    if (/\b(cima|sobe|suba|subir)\b/.test(t)) return { action: "UP", rule: "cima" };
-    if (/\b(baixo|desce|desca|descer)\b/.test(t)) return { action: "DOWN", rule: "baixo" };
-    if (/\besquerda\b/.test(t)) return { action: "LEFT", rule: "esquerda" };
-    if (/\bdireita\b/.test(t)) return { action: "RIGHT", rule: "direita" };
+  // Direcoes e OK em frases curtas ("Ivone, pra cima", "desce tres vezes").
+  if (count <= 7) {
+    if (/\b(cima|sobe|suba|subir)\b/.test(t)) return { action: "UP", rule: "cima", count: times };
+    if (/\b(baixo|desce|desca|descer)\b/.test(t)) return { action: "DOWN", rule: "baixo", count: times };
+    if (/\besquerda\b/.test(t)) return { action: "LEFT", rule: "esquerda", count: times };
+    if (/\bdireita\b/.test(t)) return { action: "RIGHT", rule: "direita", count: times };
   }
 
-  if (/\b(volta|volte|voltar|retorna|retorne|retornar|anterior)\b|\b(pra|para) tras\b/.test(t)) {
-    return { action: "BACK", rule: "voltar" };
+  if (/\b(volta|volte|voltar|retorna|retorne|retornar|anterior|sai|sair|fecha|feche|fechar)\b|\b(pra|para) tras\b/.test(t)) {
+    return { action: "BACK", rule: "voltar", count: times };
   }
 
   if (
-    count <= 4 &&
-    /\b(ok|okay|oquei|seleciona|selecione|selecionar|confirma|confirme|confirmar|clica|clique|clicar|aperta|aperte|enter|escolhe|escolha)\b/.test(t)
+    count <= 5 &&
+    /\b(ok|okay|oquei|seleciona|selecione|selecionar|confirma|confirme|confirmar|clica|clique|clicar|aperta|aperte|enter|escolhe|escolha|entra|entrar|abre esse|abre essa)\b/.test(t)
   ) {
     return { action: "OK", rule: "ok" };
   }
+
+  // "abre o app <nome>": procura o app instalado na TV pelo nome.
+  const open = t.match(/\b(?:abre|abra|abrir|liga|coloca|coloque|bota|entra|inicia|vai) (?:no |na |o |a )?(?:app|aplicativo) (?:do |da |de )?([a-z0-9 ]{3,30})$/);
+  if (open && count <= 6) return { action: "OPEN_APP", rule: "app por nome", app: open[1].trim() };
 
   return none("sem comando");
 }
